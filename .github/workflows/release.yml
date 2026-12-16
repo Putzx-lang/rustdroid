@@ -16,38 +16,89 @@ jobs:
       - name: Build release
         shell: pwsh
         run: cargo build --release --locked
-      - name: Package zip
+      - name: Download bundled runtime dependencies (official sources)
+        shell: pwsh
+        run: |
+          # FFmpeg DLLs from the official scrcpy v5.0.1 Windows release
+          # (the exact build rustdroid's DLL names target), adb from
+          # Google's official platform-tools. Hashes are pinned; the
+          # build fails loudly if upstream bytes ever change.
+          Invoke-WebRequest https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-win64-v5.0.1.zip -OutFile scrcpy.zip
+          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip -OutFile platform-tools.zip
+          $scrcpyHash = (Get-FileHash scrcpy.zip -Algorithm SHA256).Hash.ToLower()
+          if ($scrcpyHash -ne "b12a2c4ee8be317422451fc7dcf8ee20a71b5ea7ef9ad73ddd825a25316227a5") { throw "scrcpy.zip hash mismatch: $scrcpyHash" }
+          $ptHash = (Get-FileHash platform-tools.zip -Algorithm SHA256).Hash.ToLower()
+          if ($ptHash -ne "45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99") { throw "platform-tools.zip hash mismatch: $ptHash" }
+          Expand-Archive scrcpy.zip -DestinationPath deps-scrcpy
+          Expand-Archive platform-tools.zip -DestinationPath deps-platform-tools
+          Invoke-WebRequest https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt -OutFile lgpl-2.1.txt
+      - name: Package zip (self-contained, nothing else to download)
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $name = "rustdroid-v$version-windows-x86_64"
-          New-Item -ItemType Directory -Force "dist/$name/vendor" | Out-Null
-          New-Item -ItemType Directory -Force "dist/$name/third_party/ffmpeg/bin" | Out-Null
-          Copy-Item target/release/rustdroid.exe "dist/$name/"
-          Copy-Item vendor/scrcpy-server.jar "dist/$name/vendor/"
-          Copy-Item README.md, LICENSE, NOTICE "dist/$name/"
-          if (Test-Path third_party/README.md) { Copy-Item third_party/README.md "dist/$name/third_party/" }
+          $root = "dist/$name"
+          New-Item -ItemType Directory -Force "$root/vendor" | Out-Null
+          New-Item -ItemType Directory -Force "$root/third_party/ffmpeg/bin" | Out-Null
+          New-Item -ItemType Directory -Force "$root/licenses" | Out-Null
+          Copy-Item target/release/rustdroid.exe "$root/"
+          Copy-Item vendor/scrcpy-server.jar "$root/vendor/"
+          Copy-Item README.md, LICENSE, NOTICE "$root/"
+          # adb + helpers next to the exe (found before PATH)
+          Copy-Item deps-platform-tools/platform-tools/adb.exe "$root/"
+          Copy-Item deps-platform-tools/platform-tools/AdbWinApi.dll "$root/"
+          Copy-Item deps-platform-tools/platform-tools/AdbWinUsbApi.dll "$root/"
+          Copy-Item deps-platform-tools/platform-tools/NOTICE.txt "$root/licenses/platform-tools-NOTICE.txt"
+          # Only the FFmpeg DLLs rustdroid loads (avcodec depends on
+          # avutil + swresample); avformat/SDL/libusb are not needed.
+          $scrcpyDir = "deps-scrcpy/scrcpy-win64-v5.0.1"
+          Copy-Item "$scrcpyDir/avcodec-63.dll" "$root/third_party/ffmpeg/bin/"
+          Copy-Item "$scrcpyDir/avutil-61.dll" "$root/third_party/ffmpeg/bin/"
+          Copy-Item "$scrcpyDir/swresample-7.dll" "$root/third_party/ffmpeg/bin/"
+          Copy-Item "$scrcpyDir/LICENSE.txt" "$root/licenses/scrcpy-LICENSE.txt"
+          Copy-Item lgpl-2.1.txt "$root/licenses/FFmpeg-LGPL-2.1.txt"
+          @"
+          Third-party components bundled in this package
+          ===============================================
+
+          FFmpeg (avcodec-63.dll, avutil-61.dll, swresample-7.dll)
+            Taken unmodified from the official scrcpy v5.0.1 Windows
+            release: https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1
+            This software uses libraries from the FFmpeg project under
+            the LGPLv2.1. License text: FFmpeg-LGPL-2.1.txt in this
+            folder. FFmpeg source: https://ffmpeg.org/download.html
+            (the DLLs are dynamically loaded and can be replaced with
+            a compatible build).
+
+          scrcpy-server.jar and scrcpy license
+            From the scrcpy project (Apache-2.0), same v5.0.1 release.
+            License text: scrcpy-LICENSE.txt in this folder.
+
+          Android Debug Bridge (adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll)
+            From Google's official Android SDK platform-tools r37.0.1:
+            https://developer.android.com/tools/releases/platform-tools
+            Notices: platform-tools-NOTICE.txt in this folder.
+          "@ | Set-Content "$root/licenses/THIRD_PARTY_NOTICES.txt"
           @"
           rustdroid v$version (Windows x86_64)
 
-          1. Copy the FFmpeg DLLs from an official scrcpy Windows release
-             (https://github.com/Genymobile/scrcpy/releases) into
-             third_party\ffmpeg\bin\ next to rustdroid.exe:
-             avcodec-63.dll, avformat-63.dll, avutil-61.dll,
-             swresample-7.dll (and any other av*.dll). They are not
-             bundled with rustdroid.
-          2. Install Android platform-tools (adb) and enable USB
-             debugging on the phone.
-          3. Run: .\rustdroid.exe --adb D:\adb\adb.exe
-             Game preset: .\rustdroid.exe --adb D:\adb\adb.exe --max-size 1600 --video-bit-rate 8000000 --max-fps 60 --audio-buffer-ms 45 -K -M --stay-awake
-          "@ | Set-Content "dist/$name/INSTALL.txt"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Everything is included in this zip (about 11 MB): the FFmpeg
+          DLLs, adb, and the scrcpy server. Nothing else to download.
+
+          1. Extract the whole folder (keep it together).
+          2. Enable USB debugging on the phone and plug it in.
+          3. Double-click rustdroid.exe, or from a terminal:
+             .\rustdroid.exe
+             Game preset:
+             .\rustdroid.exe --max-size 1600 --video-bit-rate 8000000 --max-fps 60 --audio-buffer-ms 45 -K -M --stay-awake
+          "@ | Set-Content "$root/INSTALL.txt"
+          Compress-Archive -Path "$root" -DestinationPath "dist/$name.zip"
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ZIP=dist/$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Create or update GitHub Release
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "v$env:VERSION"
           $notes = @"
@@ -58,11 +109,12 @@ jobs:
           rendering with GDI fallback, SDK inject input plus UHID physical
           keyboard/mouse (-K/-M), clipboard, and Opus/WASAPI audio.
 
-          ### Install
-          Download the zip, extract it, copy the FFmpeg DLLs from an
-          official scrcpy Windows release into third_party\ffmpeg\bin\
-          (see INSTALL.txt in the zip; DLLs are not bundled), then run
-          .\rustdroid.exe --adb D:\adb\adb.exe
+          ### Install (one zip, nothing else to download)
+          Download the zip below (about 11 MB), extract the whole
+          folder, enable USB debugging, plug in the phone, and
+          double-click ``rustdroid.exe``. The FFmpeg DLLs, ``adb``, and
+          the scrcpy server are bundled; license texts are in the
+          ``licenses`` folder inside the zip.
 
           ### Known limitations
           Windows x86_64 only. On some Xiaomi/POCO devices the Android
