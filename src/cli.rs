@@ -274,6 +274,25 @@ pub struct Args {
     /// --no-vd-system-decorations). Combine with --start-app.
     #[arg(long)]
     pub no_vd_system_decorations: bool,
+
+    /// Verbose diagnostic logging: full device serial, adb/server
+    /// paths, server output, and periodic + exit statistics.
+    /// Without it, logs are safe to share in screenshots and bug
+    /// reports (the serial is masked, paths and stats are hidden).
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
+}
+
+/// Mask a device serial for logs: only the last 4 characters show.
+pub fn mask_serial(serial: &str) -> String {
+    let chars: Vec<char> = serial.chars().collect();
+    if chars.len() <= 4 {
+        return "****".to_owned();
+    }
+    format!(
+        "****{}",
+        chars[chars.len() - 4..].iter().collect::<String>()
+    )
 }
 
 impl Args {
@@ -346,6 +365,16 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbose_defaults_off_and_serial_is_masked() {
+        assert!(!Args::parse_from(["rustdroid"]).verbose);
+        assert!(Args::parse_from(["rustdroid", "--verbose"]).verbose);
+        assert!(Args::parse_from(["rustdroid", "-v"]).verbose);
+        assert_eq!(mask_serial("FAKE12345678WXYZ"), "****WXYZ");
+        assert_eq!(mask_serial("abc"), "****");
+        assert_eq!(mask_serial(""), "****");
+    }
 
     #[test]
     fn parses_serial_and_limits() {

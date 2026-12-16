@@ -70,7 +70,10 @@ impl Adb {
             1 => Ok(ready.remove(0).serial.clone()),
             0 => bail!("no device connected (adb devices is empty)"),
             _ => {
-                let list: Vec<&str> = ready.iter().map(|d| d.serial.as_str()).collect();
+                let list: Vec<String> = ready
+                    .iter()
+                    .map(|d| crate::cli::mask_serial(&d.serial))
+                    .collect();
                 bail!(
                     "several devices connected ({}); pick one with -s <serial>",
                     list.join(", ")
@@ -115,7 +118,7 @@ impl Adb {
     }
 
     /// Spawn `adb -s <serial> shell <args...>` and keep it running.
-    pub fn spawn_shell(&self, serial: &str, args: &[String]) -> Result<Child> {
+    pub fn spawn_shell(&self, serial: &str, args: &[String], verbose: bool) -> Result<Child> {
         let mut command = Command::new(&self.exe);
         command
             .arg("-s")
@@ -123,8 +126,18 @@ impl Adb {
             .arg("shell")
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            // Server output can carry device details; only forward it
+            // to the terminal in verbose mode.
+            .stdout(if verbose {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .stderr(if verbose {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
         command
             .spawn()
             .with_context(|| format!("could not spawn {}", self.exe.display()))

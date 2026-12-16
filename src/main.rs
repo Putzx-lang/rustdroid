@@ -93,16 +93,24 @@ fn run(args: Args) -> Result<()> {
     let scid = server::random_scid();
 
     let jar = locate_jar()?;
-    println!("device : {serial}");
-    println!("adb    : {}", adb.exe().display());
-    println!("server : {}", jar.display());
+    if args.verbose {
+        println!("device : {serial}");
+        println!("adb    : {}", adb.exe().display());
+        println!("server : {}", jar.display());
+    } else {
+        println!("device : {}", cli::mask_serial(&serial));
+    }
 
     adb.push(&serial, &jar, server::DEVICE_SERVER_PATH)?;
 
     let socket = server::socket_name(scid);
     adb.forward(&serial, port, &format!("localabstract:{socket}"))?;
 
-    let child = adb.spawn_shell(&serial, &server::build_shell_command(&args, scid))?;
+    let child = adb.spawn_shell(
+        &serial,
+        &server::build_shell_command(&args, scid),
+        args.verbose,
+    )?;
     let mut guard = Guard {
         child,
         adb,
@@ -242,7 +250,11 @@ fn run(args: Args) -> Result<()> {
     }
     if let Some(thread) = audio_thread {
         match thread.join() {
-            Ok(stats) => print_audio_stats(&stats),
+            Ok(stats) => {
+                if args.verbose {
+                    print_audio_stats(&stats);
+                }
+            }
             Err(_) => eprintln!("audio: thread panicked"),
         }
     }
@@ -641,7 +653,12 @@ fn read_video(
                     match message {
                         control::DeviceMessage::Clipboard(text) => {
                             if text != last_sent_clipboard && window.set_clipboard_text(&text) {
-                                println!("clipboard: {} chars from device", text.chars().count());
+                                if args.verbose {
+                                    println!(
+                                        "clipboard: {} chars from device",
+                                        text.chars().count()
+                                    );
+                                }
                             }
                         }
                         control::DeviceMessage::AckClipboard(_) => {}
@@ -717,7 +734,8 @@ fn read_video(
                 None => {}
             }
 
-            if last_stats_print.elapsed() >= Duration::from_secs(5) && presented > 0 {
+            if args.verbose && last_stats_print.elapsed() >= Duration::from_secs(5) && presented > 0
+            {
                 let now = Instant::now();
                 let interval_secs = now.duration_since(last_stats_print).as_secs_f64();
                 last_stats_print = now;
@@ -784,7 +802,9 @@ fn read_video(
         shared_stats.describe(),
         present_stats.describe("present").unwrap_or_default()
     );
-    print_video_stats(&stats);
+    if args.verbose {
+        print_video_stats(&stats);
+    }
     if let Some(control) = control.take() {
         let dropped = control.queue.dropped_moves();
         let rejected = control.queue.rejected();

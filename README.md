@@ -6,34 +6,99 @@
 
 <p align="center">Android screen mirroring and control over ADB, reimplemented in Rust.</p>
 
-> Work in progress. Video (GPU or GDI), mouse/keyboard control, clipboard and
-> audio playback are implemented; they still need verification on more
-> devices before any latency claim is made.
+Low-latency Android mirroring and control for weak laptops: a
+latest-frame-only pipeline that drops stale frames instead of queueing
+them, so delay does not grow over time.
 
-## Status
+## Highlights
 
-| Area | State |
-|---|---|
-| Connection (adb, server push/launch, tunnel, handshake) | done, verified on a real device |
-| Video H.264 decode + latest-frame pipeline | done, verified on a real device |
-| Rendering: Direct3D 11 YUV shader, GDI fallback, letterbox | implemented, pending device verification |
-| Control: touch, scroll, keyboard, clipboard | implemented, verified on a real device |
-| Control: UHID physical keyboard/mouse (`-K`/`-M`), `--stay-awake` | implemented, pending device verification |
-| Virtual display (`--new-display`) | experimental; app may stay windowed portrait on some OEMs |
-| Audio: Opus decode + WASAPI playback | implemented, pending device verification |
-| Camera, recording, OTG, gamepad, file drag-drop | not implemented |
+- **Latest-frame pipeline** — socket+decode, frame preparation, and
+  present run on separate threads connected by latest-frame-only
+  slots. Every packet is decoded, but only the newest frame is
+  converted and presented; stale frames are dropped, never queued.
+- **GPU rendering with a safety net** — Direct3D 11 uploads YUV
+  planes and converts in a pixel shader (flip-model swap chain,
+  maximum frame latency 1, vsync-paced); if D3D11 is unavailable or
+  the device is lost, it falls back to CPU convert + GDI blit
+  automatically.
+- **Two input modes** — SDK inject (touch/scroll/keyboard/clipboard)
+  by default, or virtual physical HID keyboard/mouse with
+  `-K`/`-M` (UHID, like scrcpy), plus `--stay-awake`.
+- **Audio** — Opus decode + WASAPI playback with a small target
+  queue (default 30 ms) instead of a permanently full device buffer.
+- **Share-safe logs by default** — the device serial is masked and
+  paths/statistics are hidden unless you pass `--verbose`.
+- **Verified on real hardware** — at
+  `--max-size 1600 --video-bit-rate 8000000 --max-fps 60 -K -M
+  --stay-awake` it stays smooth for games on a ThinkPad T470
+  (Core i5-6th-gen U, Intel HD Graphics 520, 8 GB RAM), and it runs
+  at 55-59 fps on an old vivo 1820 (Android 8.1, 2 GB RAM).
 
-## Requirements
+## Limitations
 
-- Windows x86_64 (MSVC toolchain), PowerShell recommended
-- `adb` from Android platform-tools (it does **not** need to be in `PATH`;
-  pass `--adb D:\adb\adb.exe`)
-- An Android device with USB debugging enabled
+Honest list, based on real-device testing:
+
+- **Windows only** (x86_64). No Linux/macOS client yet.
+- **FFmpeg DLLs are not bundled** — you copy them from an official
+  scrcpy Windows release (see Installation). This keeps licensing
+  and provenance clear.
+- **Invisible Android pointer on some Xiaomi/POCO devices** in
+  `-M` (UHID mouse) mode: motion works, but Android stops drawing
+  the pointer after an app opens or the display rotates, and only
+  a reboot restores it. Same bug with upstream scrcpy
+  ([Genymobile/scrcpy#6133](https://github.com/Genymobile/scrcpy/issues/6133));
+  it is in the device input stack. The default inject mouse is the
+  fallback.
+- **Virtual display is experimental** — on the POCO tested, apps
+  stay small windowed portrait on a black landscape display (OEM
+  freeform policy), same as upstream scrcpy. No server option
+  forces fullscreen.
+- **Audio can lag or crackle** — very low `--audio-buffer-ms`
+  values crackle on busy machines; raise it (e.g. 45) for
+  smoothness at some delay cost. `--no-audio` is the lowest-latency
+  mode.
+- **Not implemented**: camera source, recording, OTG, gamepad,
+  drag-and-drop file transfer, and automatic reconnect (a
+  disconnect ends the session cleanly with statistics under
+  `--verbose`).
+- **No proven latency number yet** — it feels at scrcpy level or
+  smoother on the hardware above, but a measured end-to-end
+  "<50 ms" claim has not been verified, so we do not make it.
+
+## Installation
+
+### From a release (recommended)
+
+1. Download `rustdroid-v<version>-windows-x86_64.zip` from
+   [Releases](https://github.com/Putzx-lang/rustdroid/releases) and
+   extract it. It contains `rustdroid.exe`,
+   `vendor/scrcpy-server.jar`, this README, `LICENSE`, and `NOTICE`.
+2. Copy the FFmpeg DLLs from an official
+   [scrcpy Windows release](https://github.com/Genymobile/scrcpy/releases)
+   into `third_party\ffmpeg\bin\` next to `rustdroid.exe`
+   (`avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`,
+   `swresample-7.dll`, and any other `av*.dll`). They are not
+   bundled with rustdroid.
+3. Install Android platform-tools so you have `adb` (it does **not**
+   need to be in `PATH`; pass `--adb D:\adb\adb.exe`), enable USB
+   debugging on the phone, and run:
+
+```powershell
+.\rustdroid.exe --adb D:\adb\adb.exe
+```
+
+### From source
+
+- Windows x86_64, Rust MSVC toolchain, PowerShell recommended
+- `adb` from Android platform-tools, USB debugging enabled
 - `scrcpy-server` jar in `vendor/` (already committed)
-- FFmpeg DLLs in `third_party/ffmpeg/bin/` — copy `av*.dll` and
-  `swresample-*.dll` from an official scrcpy Windows release folder, see
-  [third_party/README.md](third_party/README.md). They are intentionally not
-  committed to Git, so a fresh clone has no `third_party/ffmpeg/bin/` yet.
+- FFmpeg DLLs in `third_party/ffmpeg/bin/` as above, see
+  [third_party/README.md](third_party/README.md). They are
+  intentionally not committed to Git.
+
+```powershell
+cargo run --release -- --adb D:\adb\adb.exe
+```
 
 ## Usage
 
@@ -56,12 +121,15 @@ are full resolution, 8 Mbit/s, and panel refresh rate, which is what makes a
 slow PC fall behind and accumulate delay. Pass `--max-size 0 --max-fps 0` for
 the old unlimited behaviour. Always run a `--release` build for mirroring.
 
-While running, a stats line prints every 5 seconds, covering that interval
-only: presented fps, decoded fps (so a 30 fps source is distinguishable
-from a pipeline that cannot keep up), worst frame gap, hitches (>50 ms),
-frames dropped at each stage, and decode/convert/present timings
-(avg/p95/max). Dropped frames under heavy motion are expected on a
-weak laptop; delay that keeps *growing* over time is the failure mode to
+Default logs are safe to share: the device serial is masked and
+paths and statistics are hidden. With `--verbose`, a stats line
+prints every 5 seconds, covering that interval only: presented fps,
+decoded fps (so a 30 fps source is distinguishable from a pipeline
+that cannot keep up), worst frame gap, hitches (>50 ms), frames
+dropped at each stage, and decode/convert/present timings
+(avg/p95/max), plus the full serial, adb/server paths, and server
+output. Dropped frames under heavy motion are expected on a weak
+laptop; delay that keeps *growing* over time is the failure mode to
 report, together with that stats line.
 
 | Flag | Meaning |
@@ -87,6 +155,7 @@ report, together with that stats line.
 | `--start-app <package>` | start an app on connect, e.g. `--start-app=com.android.settings` |
 | `--keep-active` | simulate user activity so virtual displays do not sleep |
 | `--no-vd-system-decorations` | no system decorations on the virtual display |
+| `-v`, `--verbose` | diagnostic logging: full serial, paths, server output, statistics (default logs mask the serial and hide paths/stats) |
 
 Close the window to stop the session; the server process and `adb forward`
 rule are cleaned up on exit, including when the device disconnects.
@@ -193,8 +262,10 @@ drag that leaves the picture still ends cleanly.
   the virtual display section above; drop the flag to mirror the
   physical display.
 - **Still laggy** — try `--max-fps 30 --no-audio`, then
-  `--renderer gdi` to compare, and `--no-vsync`. Send the 5-second stats
-  lines and the exit statistics when reporting it.
+  `--renderer gdi` to compare, and `--no-vsync`. Re-run with
+  `--verbose` and send the 5-second stats lines and the exit
+  statistics when reporting it (check them for your serial/paths
+  before sharing).
 
 ## How it works
 
