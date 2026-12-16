@@ -12,7 +12,6 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
 
-use crate::cursor::CURSOR_OUTLINE;
 use crate::geometry::Rect;
 
 use anyhow::{Result, bail};
@@ -23,8 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetStretchBltMode, StretchDIBits,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, ClientToScreen, CreatePen, DeleteObject, FillRect, GetStockObject, PS_SOLID,
-    Polygon, ScreenToClient, SelectObject, WHITE_BRUSH,
+    BLACK_BRUSH, ClientToScreen, FillRect, GetStockObject, ScreenToClient,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -193,12 +191,6 @@ struct Frame {
 /// `WM_PAINT`; both run on the same thread.
 static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
 
-/// Synthetic cursor tip (window coordinates) drawn over the picture
-/// in UHID mouse mode; `None` when not captured / overlay disabled.
-/// Read by `paint_frame` so GDI repaints keep the cursor, and by the
-/// idle redraw path in D3D11 mode.
-static CURSOR_OVERLAY: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-
 pub struct Window {
     hwnd: HWND,
 }
@@ -343,39 +335,6 @@ impl Window {
     /// destroy so the user can never be locked in.
     pub fn set_mouse_capture(&self, capture: bool) {
         unsafe { set_mouse_capture(self.hwnd, capture) }
-    }
-
-    /// Set/clear the synthetic cursor drawn over the picture.
-    pub fn set_cursor_overlay(&self, pos: Option<(i32, i32)>) {
-        *CURSOR_OVERLAY
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pos;
-    }
-
-    /// Draw the synthetic cursor right now, without a new frame.
-    /// Used when the picture is static (no frame to present) but the
-    /// mouse moved: in D3D11 mode this GDI drawing sits on top until
-    /// the next Present redraws it in the shader pass; in GDI mode
-    /// the stored frame is repainted first so the old cursor does
-    /// not smear.
-    pub fn draw_cursor_overlay_now(&self, gpu_mode: bool) {
-        unsafe {
-            let hdc = GetDC(self.hwnd);
-            if hdc.is_null() {
-                return;
-            }
-            if gpu_mode {
-                if let Some((x, y)) = *CURSOR_OVERLAY
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                {
-                    draw_cursor(hdc, x, y);
-                }
-            } else {
-                paint_frame(hdc, self.hwnd);
-            }
-            ReleaseDC(self.hwnd, hdc);
-        }
     }
 
     /// Drain pending input events (call after `pump`).
@@ -702,14 +661,6 @@ unsafe fn paint_frame(hdc: windows_sys::Win32::Graphics::Gdi::HDC, hwnd: HWND) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(frame) = frame.as_ref() else {
-        // No GDI frame stored (D3D11 mode expose): at least keep the
-        // synthetic cursor visible until the next Present.
-        if let Some((x, y)) = *CURSOR_OVERLAY
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            unsafe { draw_cursor(hdc, x, y) };
-        }
         return;
     };
 
@@ -774,37 +725,6 @@ unsafe fn paint_frame(hdc: windows_sys::Win32::Graphics::Gdi::HDC, hwnd: HWND) {
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
-        }
-        if let Some((x, y)) = *CURSOR_OVERLAY
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            draw_cursor(hdc, x, y);
-        }
-    }
-}
-
-/// Draw the synthetic arrow with its tip at (`x`, `y`): black outline
-/// pass scaled up about the tip, then the white fill. Same triangle
-/// list as the D3D11 pass so both renderers show the same cursor.
-unsafe fn draw_cursor(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32) {
-    unsafe {
-        for (scale, brush_id) in [(1.3f32, BLACK_BRUSH), (1.0f32, WHITE_BRUSH)] {
-            let pen = CreatePen(PS_SOLID, 1, if scale > 1.0 { 0 } else { 0x00ff_ffff });
-            let brush = GetStockObject(brush_id);
-            let old_pen = SelectObject(hdc, pen);
-            let old_brush = SelectObject(hdc, brush);
-            let points: Vec<windows_sys::Win32::Foundation::POINT> = CURSOR_OUTLINE
-                .iter()
-                .map(|(px, py)| windows_sys::Win32::Foundation::POINT {
-                    x: x + (px * scale).round() as i32,
-                    y: y + (py * scale).round() as i32,
-                })
-                .collect();
-            Polygon(hdc, points.as_ptr(), points.len() as i32);
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_brush);
-            DeleteObject(pen);
         }
     }
 }

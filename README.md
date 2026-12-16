@@ -20,7 +20,6 @@
 | Control: touch, scroll, keyboard, clipboard | implemented, verified on a real device |
 | Control: UHID physical keyboard/mouse (`-K`/`-M`), `--stay-awake` | implemented, pending device verification |
 | Virtual display (`--new-display`) | experimental; app may stay windowed portrait on some OEMs |
-| Synthetic cursor overlay (`-M`) | implemented, pending device verification |
 | Audio: Opus decode + WASAPI playback | implemented, pending device verification |
 | Camera, recording, OTG, gamepad, file drag-drop | not implemented |
 
@@ -88,8 +87,6 @@ report, together with that stats line.
 | `--start-app <package>` | start an app on connect, e.g. `--start-app=com.android.settings` |
 | `--keep-active` | simulate user activity so virtual displays do not sleep |
 | `--no-vd-system-decorations` | no system decorations on the virtual display |
-| `--no-cursor-overlay` | do not draw the synthetic cursor in `-M` mode |
-| `--cursor-sensitivity <float>` | synthetic cursor calibration (default 1.0) |
 
 Close the window to stop the session; the server process and `adb forward`
 rule are cleaned up on exit, including when the device disconnects.
@@ -136,22 +133,6 @@ your device, exit cleanly (close the window), and if it does not
 recover, reboot the phone and use the default SDK inject mode (no
 `-M`) as the fallback.
 
-Workaround: while the mouse is captured, rustdroid draws its own
-arrow cursor over the picture, estimated from the same relative
-motion sent to Android (both renderers, including when the picture
-is static). There is no absolute-pointer/digitizer mouse mode in
-upstream scrcpy (only `sdk`/`uhid`/`aoa`/`disabled`), and a custom
-digitizer descriptor would be classified as a touchscreen, not a
-pointer, so the overlay is the reliable client-side answer. It is
-an estimate: Android pointer speed/acceleration is not observable
-from the client, so it drifts, especially on fast flicks. Calibrate
-with `--cursor-sensitivity` (lower if the arrow runs ahead of the
-real pointer, higher if it lags; with a downscaled session such as
-`--max-size 1600` on a 1080x2400 phone, values around 0.6-0.8 are a
-reasonable starting point), recenter with **Ctrl+Shift+R** while
-captured, or push the mouse hard into a corner to re-sync that axis
-(both pointers clamp at the edge). `--no-cursor-overlay` disables
-it if your device shows the real pointer.
 
 ### Virtual display (`--new-display`, experimental)
 
@@ -201,12 +182,13 @@ drag that leaves the picture still ends cleanly.
   into `third_party\ffmpeg\bin\`, or set `RUSTDROID_FFMPEG_DIR`.
 - **Cargo not found in the Git/MSYS2 terminal** — use PowerShell, where the
   MSVC Rust toolchain is on `PATH`.
-- **Android pointer invisible in `-M` mode** — the synthetic cursor
-  overlay is drawn by default; calibrate it with
-  `--cursor-sensitivity`, recenter with Ctrl+Shift+R. If the real
-  pointer is gone after exiting, close the window cleanly, reboot
-  the phone if it does not come back, and fall back to the default
-  inject mouse (drop `-M`).
+- **Android pointer invisible in `-M` mode** — known Xiaomi/POCO
+  input-stack bug (see the UHID section above): motion works but
+  Android does not draw the pointer, typically after an app opens
+  or the display rotates, and reconnecting does not restore it.
+  Close the window cleanly; if the pointer does not come back,
+  reboot the phone. The default inject mouse (drop `-M`) is the
+  fallback that always shows where you click.
 - **Black screen / small windowed app with `--new-display`** — see
   the virtual display section above; drop the flag to mirror the
   physical display.

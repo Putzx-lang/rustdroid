@@ -4,7 +4,6 @@ mod audio_buffer;
 mod bmp;
 mod cli;
 mod control;
-mod cursor;
 mod d3d11;
 mod ffi;
 mod geometry;
@@ -174,13 +173,7 @@ fn run(args: Args) -> Result<()> {
         println!("input  : keyboard UHID (virtual physical keyboard)");
     }
     if args.mouse_mode() == MouseMode::Uhid {
-        if args.no_cursor_overlay {
-            println!("input  : mouse UHID (click picture to capture, Ctrl+Alt releases)");
-        } else {
-            println!(
-                "input  : mouse UHID (click picture to capture, Ctrl+Alt releases, Ctrl+Shift+R recenters synthetic cursor)"
-            );
-        }
+        println!("input  : mouse UHID (click picture to capture, Ctrl+Alt releases)");
     }
     if args.stay_awake {
         println!("power  : stay awake while plugged in");
@@ -579,10 +572,7 @@ fn read_video(
         args.raw_keys,
         args.keyboard_mode() == KeyboardMode::Uhid,
         args.mouse_mode() == MouseMode::Uhid,
-        !args.no_cursor_overlay,
-        args.cursor_sensitivity,
     );
-    let mut last_cursor_pos: Option<(i32, i32)> = None;
     let mut clipboard_sequence = 0u64;
     let mut last_sent_clipboard = String::new();
     let mut last_stats_print = Instant::now();
@@ -646,11 +636,6 @@ fn read_video(
                 &mut clipboard_sequence,
                 &mut last_sent_clipboard,
             );
-            // Synthetic cursor for devices where the Android pointer
-            // stays invisible in UHID mode. Set before presenting so
-            // both renderers draw it over this frame.
-            let cursor_pos = mapper.cursor_overlay_pos();
-            window.set_cursor_overlay(cursor_pos);
             if let Some(control) = control.as_ref() {
                 while let Ok(message) = control.device_rx.try_recv() {
                     match message {
@@ -665,7 +650,6 @@ fn read_video(
                 }
             }
 
-            let mut presented_this_iteration = false;
             match present_slot.take_timeout(Duration::from_millis(2)) {
                 Some(frame) => {
                     let present_start = Instant::now();
@@ -677,7 +661,7 @@ fn read_video(
                             let mut presented_ok = false;
                             let mut gpu_failed = false;
                             if let (Some(gpu), Some(rect)) = (gpu.as_mut(), rect) {
-                                match gpu.present(&decoded, rect, cursor_pos) {
+                                match gpu.present(&decoded, rect) {
                                     Ok(()) => presented_ok = true,
                                     Err(err) => {
                                         eprintln!(
@@ -727,21 +711,11 @@ fn read_video(
                     }
                     present_stats.record(present_start.elapsed());
                     presented += 1;
-                    presented_this_iteration = true;
                     fps.record(Instant::now());
                 }
                 None if present_slot.is_closed() => break,
                 None => {}
             }
-            // Static picture + moving mouse: no frame to present, so
-            // redraw the synthetic cursor directly or it would freeze
-            // until the next video frame (idle chat screens, menus).
-            if !presented_this_iteration && cursor_pos != last_cursor_pos {
-                if cursor_pos.is_some() {
-                    window.draw_cursor_overlay_now(gpu.is_some());
-                }
-            }
-            last_cursor_pos = cursor_pos;
 
             if last_stats_print.elapsed() >= Duration::from_secs(5) && presented > 0 {
                 let now = Instant::now();

@@ -13,16 +13,6 @@ pub const DEFAULT_MAX_SIZE: u16 = 1024;
 pub const DEFAULT_VIDEO_BIT_RATE: u32 = 4_000_000;
 pub const DEFAULT_MAX_FPS: f32 = 60.0;
 
-fn parse_cursor_sensitivity(value: &str) -> Result<f32, String> {
-    let sensitivity: f32 = value
-        .parse()
-        .map_err(|_| format!("invalid cursor sensitivity: {value}"))?;
-    if !sensitivity.is_finite() || sensitivity <= 0.0 || sensitivity > 10.0 {
-        return Err(format!("cursor sensitivity must be in (0, 10]: {value}"));
-    }
-    Ok(sensitivity)
-}
-
 fn parse_max_fps(value: &str) -> Result<f32, String> {
     let fps: f32 = value
         .parse()
@@ -284,23 +274,6 @@ pub struct Args {
     /// --no-vd-system-decorations). Combine with --start-app.
     #[arg(long)]
     pub no_vd_system_decorations: bool,
-
-    /// Do not draw the client-side synthetic cursor in UHID mouse
-    /// mode. The overlay exists because on some Xiaomi/POCO devices
-    /// the Android pointer never becomes visible in UHID mode even
-    /// though motion works; disable it if your device shows the
-    /// real pointer.
-    #[arg(long)]
-    pub no_cursor_overlay: bool,
-
-    /// Calibration for the synthetic cursor overlay: how far the
-    /// drawn cursor moves per mouse count, relative to the session
-    /// size. Android pointer speed/acceleration is not observable
-    /// from the client, so the estimate drifts; lower this if the
-    /// overlay runs ahead of the real pointer, raise it if it lags.
-    /// Ctrl+Shift+R recenters the overlay while captured.
-    #[arg(long, default_value_t = 1.0, value_parser = parse_cursor_sensitivity)]
-    pub cursor_sensitivity: f32,
 }
 
 impl Args {
@@ -544,27 +517,5 @@ mod tests {
             "1600",
         ]);
         assert_eq!(args.effective_max_size(), 1600);
-    }
-
-    #[test]
-    fn cursor_overlay_flags() {
-        let args = Args::parse_from(["rustdroid", "-M"]);
-        assert!(!args.no_cursor_overlay);
-        assert_eq!(args.cursor_sensitivity, 1.0);
-        let args = Args::parse_from([
-            "rustdroid",
-            "-M",
-            "--no-cursor-overlay",
-            "--cursor-sensitivity=0.7",
-        ]);
-        assert!(args.no_cursor_overlay);
-        assert!((args.cursor_sensitivity - 0.7).abs() < f32::EPSILON);
-        for bad in ["0", "-1", "11", "abc"] {
-            assert!(
-                Args::try_parse_from(["rustdroid", &format!("--cursor-sensitivity={bad}")])
-                    .is_err(),
-                "should reject {bad}"
-            );
-        }
     }
 }
