@@ -39,9 +39,10 @@ them, so delay does not grow over time.
 Honest list, based on real-device testing:
 
 - **Windows only** (x86_64). No Linux/macOS client yet.
-- **FFmpeg DLLs are not bundled** — you copy them from an official
-  scrcpy Windows release (see Installation). This keeps licensing
-  and provenance clear.
+- **The release zip is self-contained** (~11 MB): it bundles the
+  FFmpeg DLLs, `adb`, and the scrcpy server, so there is nothing
+  else to download. Building from source still needs those pieces
+  provided locally (see Installation).
 - **Invisible Android pointer on some Xiaomi/POCO devices** in
   `-M` (UHID mouse) mode: motion works, but Android stops drawing
   the pointer after an app opens or the display rotates, and only
@@ -69,32 +70,42 @@ Honest list, based on real-device testing:
 
 ### From a release (recommended)
 
+One zip, nothing else to download (~11 MB):
+
 1. Download `rustdroid-v<version>-windows-x86_64.zip` from
    [Releases](https://github.com/Putzx-lang/rustdroid/releases) and
-   extract it. It contains `rustdroid.exe`,
-   `vendor/scrcpy-server.jar`, this README, `LICENSE`, and `NOTICE`.
-2. Copy the FFmpeg DLLs from an official
-   [scrcpy Windows release](https://github.com/Genymobile/scrcpy/releases)
-   into `third_party\ffmpeg\bin\` next to `rustdroid.exe`
-   (`avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`,
-   `swresample-7.dll`, and any other `av*.dll`). They are not
-   bundled with rustdroid.
-3. Install Android platform-tools so you have `adb` (it does **not**
-   need to be in `PATH`; pass `--adb D:\adb\adb.exe`), enable USB
-   debugging on the phone, and run:
+   extract the whole folder.
+2. Enable USB debugging on the phone, plug it in, and double-click
+   `rustdroid.exe` — or run it from a terminal for flags:
 
 ```powershell
-.\rustdroid.exe --adb D:\adb\adb.exe
+.\rustdroid.exe
+.\rustdroid.exe --max-size 1600 --video-bit-rate 8000000 --max-fps 60 --audio-buffer-ms 45 -K -M --stay-awake
 ```
+
+The zip already contains everything: `rustdroid.exe`, `adb.exe`
+(with its two `AdbWin*.dll` helpers), the FFmpeg DLLs in
+`third_party\ffmpeg\bin\`, `vendor\scrcpy-server.jar`, and the
+third-party license texts in `licenses\`. Keep the folder
+together; the exe finds `adb` and the DLLs next to itself, no
+`PATH` setup and no separate downloads. The bundled FFmpeg DLLs
+come from the official scrcpy v5.0.1 Windows release and `adb`
+from Google's official platform-tools; see
+`licenses\THIRD_PARTY_NOTICES.txt` in the zip for versions,
+sources, and license texts.
 
 ### From source
 
 - Windows x86_64, Rust MSVC toolchain, PowerShell recommended
-- `adb` from Android platform-tools, USB debugging enabled
+- `adb` from Android platform-tools (or reuse the `adb.exe` from a
+  release zip next to the built exe), USB debugging enabled
 - `scrcpy-server` jar in `vendor/` (already committed)
-- FFmpeg DLLs in `third_party/ffmpeg/bin/` as above, see
-  [third_party/README.md](third_party/README.md). They are
-  intentionally not committed to Git.
+- FFmpeg DLLs (`avcodec-63.dll`, `avutil-61.dll`,
+  `swresample-7.dll`) in `third_party/ffmpeg/bin/` or beside the
+  exe, e.g. copied from a release zip or an official scrcpy
+  Windows release. They are intentionally not committed to Git;
+  the release workflow downloads and bundles them at packaging
+  time.
 
 ```powershell
 cargo run --release -- --adb D:\adb\adb.exe
@@ -242,13 +253,17 @@ drag that leaves the picture still ends cleanly.
 
 ## Troubleshooting
 
-- **`adb` is not recognized** — adb is not in `PATH`. Use
+- **`adb` not found** — the release zip bundles `adb.exe` next to
+  `rustdroid.exe`; extract the whole zip and keep them together.
+  For a source build, install platform-tools or pass
   `--adb D:\path\to\adb.exe`, and check the device first with
-  `D:\path\to\adb.exe devices` (it must say `device`, not `unauthorized`;
-  accept the USB-debugging prompt on the phone).
-- **FFmpeg DLLs not found** — copy `avcodec-63.dll`, `avutil-61.dll` (and
-  the other `av*.dll` / `swresample-*.dll`) from a scrcpy Windows release
-  into `third_party\ffmpeg\bin\`, or set `RUSTDROID_FFMPEG_DIR`.
+  `adb devices` (it must say `device`, not `unauthorized`; accept
+  the USB-debugging prompt on the phone).
+- **FFmpeg DLLs not found** — the release zip bundles them in
+  `third_party\ffmpeg\bin\` next to `rustdroid.exe`; extract the
+  whole zip and keep that folder beside the exe. For a source
+  build, copy `avcodec-63.dll`, `avutil-61.dll`, and
+  `swresample-7.dll` there, or set `RUSTDROID_FFMPEG_DIR`.
 - **Cargo not found in the Git/MSYS2 terminal** — use PowerShell, where the
   MSVC Rust toolchain is on `PATH`.
 - **Android pointer invisible in `-M` mode** — known Xiaomi/POCO

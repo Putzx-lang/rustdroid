@@ -998,6 +998,20 @@ fn open_library(dir: &Path, stem: &str) -> Result<Library> {
     }
 }
 
+fn ffmpeg_candidates(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("third_party").join("ffmpeg").join("bin"));
+        candidates.push(dir.to_path_buf());
+    }
+    if let Some(dir) = cwd {
+        candidates.push(dir.join("third_party").join("ffmpeg").join("bin"));
+        candidates.push(dir.to_path_buf());
+    }
+    candidates.dedup();
+    candidates
+}
+
 fn locate_ffmpeg_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("RUSTDROID_FFMPEG_DIR") {
         let dir = PathBuf::from(dir);
@@ -1007,27 +1021,42 @@ fn locate_ffmpeg_dir() -> Result<PathBuf> {
         bail!("RUSTDROID_FFMPEG_DIR is not a directory: {}", dir.display());
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("third_party").join("ffmpeg").join("bin"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("third_party").join("ffmpeg").join("bin"));
-            candidates.push(dir.to_path_buf());
-        }
-    }
-
-    candidates
+    // Exe-relative first so double-clicking rustdroid.exe in Explorer
+    // works regardless of the working directory: the release zip ships
+    // the DLLs in third_party/ffmpeg/bin next to the exe, and DLLs
+    // placed directly beside the exe are accepted too.
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    ffmpeg_candidates(exe_dir.as_deref(), cwd.as_deref())
         .into_iter()
         .find(|dir| dir.join("avcodec-63.dll").is_file())
-        .context("FFmpeg DLLs not found (expected third_party/ffmpeg/bin)")
+        .context(
+            "FFmpeg DLLs not found. The release zip bundles them in \
+             third_party\\ffmpeg\\bin next to rustdroid.exe; extract the \
+             whole zip and keep that folder beside the exe (or set \
+             RUSTDROID_FFMPEG_DIR to a folder containing avcodec-63.dll)",
+        )
 }
 
 #[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_candidates_prefer_exe_relative_paths() {
+        let exe_dir = Path::new("C:/rustdroid");
+        let cwd = Path::new("C:/elsewhere");
+        let candidates = ffmpeg_candidates(Some(exe_dir), Some(cwd));
+        assert_eq!(
+            candidates[0],
+            exe_dir.join("third_party").join("ffmpeg").join("bin")
+        );
+        assert_eq!(candidates[1], exe_dir.to_path_buf());
+        assert!(candidates[2].starts_with(cwd));
+    }
 
     #[test]
     fn audio_layout_accepts_planar_stereo_float() {

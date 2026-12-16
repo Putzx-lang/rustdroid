@@ -17,7 +17,8 @@ pub struct Adb {
 }
 
 impl Adb {
-    /// Find adb: explicit path, then PATH, then the usual Windows locations.
+    /// Find adb: explicit path, then next to rustdroid.exe (the release
+    /// zip bundles adb.exe there), then PATH, then usual Windows locations.
     pub fn locate(explicit: Option<&Path>) -> Result<Self> {
         if let Some(path) = explicit {
             if path.is_file() {
@@ -32,7 +33,11 @@ impl Adb {
             return Ok(Self { exe: found });
         }
 
-        bail!("adb not found. Install Android platform-tools or pass --adb <path>")
+        bail!(
+            "adb not found. The release zip bundles adb.exe next to \
+             rustdroid.exe; if you moved the exe, keep adb.exe beside it, \
+             install Android platform-tools, or pass --adb <path>"
+        )
     }
 
     pub fn exe(&self) -> &Path {
@@ -153,8 +158,29 @@ impl Adb {
     }
 }
 
+fn bundled_adb_candidates(exe_dir: Option<&Path>, exe_name: &str) -> Vec<PathBuf> {
+    match exe_dir {
+        Some(dir) => vec![
+            dir.join(exe_name),
+            dir.join("platform-tools").join(exe_name),
+        ],
+        None => Vec::new(),
+    }
+}
+
 fn which_adb() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+
+    // Bundled copy first: the release zip ships adb.exe next to
+    // rustdroid.exe, so a double-click works with no install and no PATH.
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    for candidate in bundled_adb_candidates(exe_dir.as_deref(), exe_name) {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
 
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -234,6 +260,15 @@ mod tests {
         assert_eq!(devices[0].state, "device");
         assert_eq!(devices[1].serial, "10.0.0.5:5555");
         assert_eq!(devices[2].state, "unauthorized");
+    }
+
+    #[test]
+    fn bundled_adb_is_checked_next_to_the_exe_first() {
+        let dir = Path::new("C:/rustdroid");
+        let candidates = bundled_adb_candidates(Some(dir), "adb.exe");
+        assert_eq!(candidates[0], dir.join("adb.exe"));
+        assert_eq!(candidates[1], dir.join("platform-tools").join("adb.exe"));
+        assert!(bundled_adb_candidates(None, "adb.exe").is_empty());
     }
 
     #[test]
