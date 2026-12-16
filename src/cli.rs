@@ -253,6 +253,24 @@ pub struct Args {
         require_equals = false
     )]
     pub new_display: Option<NewDisplay>,
+
+    /// Start an Android app by package name on connect (scrcpy
+    /// --start-app), e.g. --start-app=com.android.settings. Useful
+    /// with --new-display: some devices have no launcher on virtual
+    /// displays and show a black screen until an app is started.
+    #[arg(long)]
+    pub start_app: Option<String>,
+
+    /// Keep the device active by simulating user activity (scrcpy
+    /// --keep-active); prevents virtual displays sleeping from
+    /// inactivity. Forwarded as keep_active=true.
+    #[arg(long)]
+    pub keep_active: bool,
+
+    /// Disable system decorations on the virtual display (scrcpy
+    /// --no-vd-system-decorations). Combine with --start-app.
+    #[arg(long)]
+    pub no_vd_system_decorations: bool,
 }
 
 impl Args {
@@ -281,6 +299,19 @@ impl Args {
         }
         if uhid && self.no_window {
             return Err("-K/-M (UHID input) need the window; drop --no-window".to_owned());
+        }
+        if let Some(package) = &self.start_app {
+            if package.is_empty()
+                || package.len() > 255
+                || !package
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
+                return Err(format!("invalid --start-app package name: {package:?}"));
+            }
+            if self.no_control {
+                return Err("--start-app needs the control socket; drop --no-control".to_owned());
+            }
         }
         if self.keyboard_mode() == KeyboardMode::Uhid && self.raw_keys {
             return Err(
@@ -377,6 +408,25 @@ mod tests {
         // Mouse UHID alone with raw keys (SDK keyboard) is fine.
         let args = Args::parse_from(["rustdroid", "-M", "--raw-keys"]);
         assert!(args.validate().is_ok());
+    }
+
+    #[test]
+    fn parses_start_app_and_virtual_display_helpers() {
+        let args = Args::parse_from([
+            "rustdroid",
+            "--new-display=1920x1080/180",
+            "--start-app=com.android.settings",
+            "--keep-active",
+            "--no-vd-system-decorations",
+        ]);
+        assert_eq!(args.start_app.as_deref(), Some("com.android.settings"));
+        assert!(args.keep_active);
+        assert!(args.no_vd_system_decorations);
+        assert!(args.validate().is_ok());
+        let args = Args::parse_from(["rustdroid", "--start-app=bad package!"]);
+        assert!(args.validate().is_err());
+        let args = Args::parse_from(["rustdroid", "--start-app=com.example", "--no-control"]);
+        assert!(args.validate().is_err());
     }
 
     #[test]

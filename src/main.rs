@@ -185,6 +185,12 @@ fn run(args: Args) -> Result<()> {
             args.mouse_mode() == MouseMode::Uhid,
         )
     });
+    if let (Some(control), Some(package)) = (control.as_ref(), args.start_app.as_deref()) {
+        println!("app    : starting {package}");
+        control
+            .queue
+            .push_undroppable(control::encode_start_app(package));
+    }
 
     let mut window = if args.no_window {
         None

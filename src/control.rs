@@ -25,6 +25,7 @@ pub const TYPE_SET_CLIPBOARD: u8 = 9;
 pub const TYPE_UHID_CREATE: u8 = 12;
 pub const TYPE_UHID_INPUT: u8 = 13;
 pub const TYPE_UHID_DESTROY: u8 = 14;
+pub const TYPE_START_APP: u8 = 16;
 
 pub const ACTION_DOWN: u8 = 0;
 pub const ACTION_UP: u8 = 1;
@@ -232,6 +233,17 @@ pub fn encode_uhid_destroy(id: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(3);
     out.push(TYPE_UHID_DESTROY);
     out.extend_from_slice(&id.to_be_bytes());
+    out
+}
+
+/// START_APP: type, package name as tiny string (u8 length + UTF-8,
+/// max 255 bytes). Layout from upstream v5.0.1 `control_msg.c`.
+pub fn encode_start_app(package: &str) -> Vec<u8> {
+    let package = truncate_utf8(package, 255);
+    let mut out = Vec::with_capacity(2 + package.len());
+    out.push(TYPE_START_APP);
+    out.push(package.len() as u8);
+    out.extend_from_slice(package.as_bytes());
     out
 }
 
@@ -625,6 +637,12 @@ mod tests {
         // DESTROY: type 14, id.
         assert_eq!(encode_uhid_destroy(1), vec![14, 0, 1]);
         assert_eq!(encode_uhid_destroy(2), vec![14, 0, 2]);
+
+        // START_APP: type 16, tiny string.
+        assert_eq!(
+            encode_start_app("com.android.settings"),
+            [vec![16, 20], b"com.android.settings".to_vec()].concat()
+        );
     }
 
     #[test]

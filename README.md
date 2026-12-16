@@ -84,6 +84,9 @@ report, together with that stats line.
 | `-M`, `--mouse=uhid` | virtual physical HID mouse, relative motion, real Android pointer (default `--mouse=sdk` inject) |
 | `-w`, `--stay-awake` | keep the device awake while plugged in |
 | `--new-display[=WxH[/DPI]]` | experimental virtual display, e.g. `--new-display=1920x1080/180` |
+| `--start-app <package>` | start an app on connect, e.g. `--start-app=com.android.settings` |
+| `--keep-active` | simulate user activity so virtual displays do not sleep |
+| `--no-vd-system-decorations` | no system decorations on the virtual display |
 
 Close the window to stop the session; the server process and `adb forward`
 rule are cleaned up on exit, including when the device disconnects.
@@ -137,7 +140,14 @@ the server (same option upstream scrcpy uses). It is **not** the
 default: on the POCO this was developed against, upstream scrcpy
 showed only a black screen for a virtual display, so expect the same
 until proven otherwise on your device. Note `--max-size` still caps
-the streamed session size.
+the streamed session size. Upstream docs note some devices have no
+launcher on virtual displays, so the display is simply empty: try
+starting an app explicitly first, which separates "no content" from
+"encoder/display broken":
+
+```powershell
+cargo run --release -- --adb D:\adb\adb.exe --new-display=1920x1080/180 --start-app=com.android.settings -K -M --stay-awake
+```
 
 The picture is letterboxed (aspect ratio preserved) when the window is
 resized or the phone rotates; clicks on the black bars are ignored, and a

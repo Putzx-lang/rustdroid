@@ -65,6 +65,12 @@ pub fn build_shell_command(args: &Args, scid: u32) -> Vec<String> {
     if let Some(new_display) = args.new_display {
         command.push(format!("new_display={new_display}"));
     }
+    if args.keep_active {
+        command.push("keep_active=true".to_owned());
+    }
+    if args.no_vd_system_decorations {
+        command.push("vd_system_decorations=false".to_owned());
+    }
     command.push(format!("max_size={}", args.max_size));
     command.push(format!("video_bit_rate={}", args.video_bit_rate));
     command.push(format!("max_fps={}", format_max_fps(args.max_fps)));
@@ -157,6 +163,11 @@ mod tests {
         assert!(!command.iter().any(|a| a.starts_with("stay_awake")));
         assert!(!command.iter().any(|a| a.starts_with("new_display")));
         assert!(!command.iter().any(|a| a.contains("uhid")));
+
+        let command =
+            build_shell_command(&args(&["--keep-active", "--no-vd-system-decorations"]), 1);
+        assert!(command.contains(&"keep_active=true".to_owned()));
+        assert!(command.contains(&"vd_system_decorations=false".to_owned()));
 
         // Bare --new-display forwards the empty value (server defaults).
         let command = build_shell_command(&args(&["--new-display"]), 1);
