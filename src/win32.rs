@@ -21,17 +21,24 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SetBrushOrgEx, SetDIBitsToDevice,
     SetStretchBltMode, StretchDIBits,
 };
-use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, FillRect, GetStockObject, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{
+    BLACK_BRUSH, ClientToScreen, FillRect, GetStockObject, ScreenToClient,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, IDC_ARROW, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SIZE,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, IDC_ARROW,
+    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA,
+    SW_SHOW, SetCursorPos, ShowCursor, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 
 // Window messages and mouse-key flags (stable Win32 values).
@@ -52,6 +59,8 @@ const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_XBUTTONUP: u32 = 0x020C;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_KILLFOCUS: u32 = 0x0008;
+const WM_INPUT: u32 = 0x00ff;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const MK_LBUTTON: usize = 0x0001;
 const MK_RBUTTON: usize = 0x0002;
 const MK_MBUTTON: usize = 0x0010;
@@ -97,15 +106,38 @@ pub enum InputEvent {
         down: bool,
         repeat: u16,
         extended: bool,
+        /// PS/2 set-1 scancode (physical position), for UHID mapping.
+        scancode: u8,
     },
     Char(char),
     FocusLost,
+    /// Relative mouse motion from Raw Input (no acceleration, no
+    /// clipping at the window edge). Only meaningful in UHID mouse mode.
+    MouseRelative {
+        dx: i32,
+        dy: i32,
+    },
+    /// The system took mouse capture away (Alt+Tab, another window).
+    CaptureLost,
 }
 
 static EVENTS: Mutex<VecDeque<InputEvent>> = Mutex::new(VecDeque::new());
 
 fn push_event(event: InputEvent) {
     let mut queue = EVENTS.lock().unwrap_or_else(|p| p.into_inner());
+    // Relative deltas must never be dropped or replaced (that would lose
+    // motion); merge into a still-pending relative event by summing.
+    if let InputEvent::MouseRelative { dx, dy } = event {
+        if let Some(InputEvent::MouseRelative {
+            dx: pending_dx,
+            dy: pending_dy,
+        }) = queue.back_mut()
+        {
+            *pending_dx = pending_dx.saturating_add(dx);
+            *pending_dy = pending_dy.saturating_add(dy);
+            return;
+        }
+    }
     // A flooded queue means the UI loop is stuck; drop mouse moves first,
     // they are the only events whose loss is harmless.
     if queue.len() >= 1024 {
@@ -209,6 +241,23 @@ impl Window {
 
             ShowWindow(hwnd, SW_SHOW);
 
+            // Raw Input for relative mouse motion (UHID mouse mode).
+            // Legacy mouse messages keep flowing (no RIDEV_NOLEGACY):
+            // buttons/wheel and the SDK inject mode still use them.
+            // Registration failure only disables relative motion.
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 0x01, // Generic Desktop
+                usUsage: 0x02,     // Mouse
+                dwFlags: 0,
+                hwndTarget: hwnd,
+            };
+            if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                eprintln!(
+                    "input: RegisterRawInputDevices failed (error {}); UHID mouse relative motion unavailable",
+                    GetLastError()
+                );
+            }
+
             Ok(Self { hwnd })
         }
     }
@@ -277,6 +326,15 @@ impl Window {
     /// Raw HWND for the D3D11 swap chain.
     pub fn hwnd_raw(&self) -> *mut c_void {
         self.hwnd as *mut c_void
+    }
+
+    /// Capture the mouse for UHID relative mode: clip the PC cursor to
+    /// the client area, hide it, and take Win32 capture. Releasing
+    /// restores all three. Idempotent; the mapper decides when, the
+    /// window procedure also releases on focus loss / capture change /
+    /// destroy so the user can never be locked in.
+    pub fn set_mouse_capture(&self, capture: bool) {
+        unsafe { set_mouse_capture(self.hwnd, capture) }
     }
 
     /// Drain pending input events (call after `pump`).
@@ -351,6 +409,54 @@ impl Drop for Window {
     }
 }
 
+static MOUSE_CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See `Window::set_mouse_capture`. ShowCursor is counter-based, so the
+/// state flag keeps show/hide balanced.
+unsafe fn set_mouse_capture(hwnd: HWND, capture: bool) {
+    use std::sync::atomic::Ordering;
+    if capture {
+        if MOUSE_CAPTURED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        unsafe {
+            let mut rect: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rect);
+            let mut top_left = windows_sys::Win32::Foundation::POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let mut bottom_right = windows_sys::Win32::Foundation::POINT {
+                x: rect.right,
+                y: rect.bottom,
+            };
+            ClientToScreen(hwnd, &mut top_left);
+            ClientToScreen(hwnd, &mut bottom_right);
+            let clip = RECT {
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            };
+            ClipCursor(&clip);
+            // Park the hidden cursor in the middle so legacy absolute
+            // messages stay inside the picture.
+            SetCursorPos((clip.left + clip.right) / 2, (clip.top + clip.bottom) / 2);
+            ShowCursor(0);
+            SetCapture(hwnd);
+        }
+    } else {
+        if !MOUSE_CAPTURED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        unsafe {
+            ClipCursor(std::ptr::null());
+            ShowCursor(1);
+            ReleaseCapture();
+        }
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -376,7 +482,9 @@ unsafe extern "system" fn window_proc(
                 _ if (wparam >> 16) & 0xffff == 1 => MouseButton::X1,
                 _ => MouseButton::X2,
             };
-            unsafe { SetCapture(hwnd) };
+            if !MOUSE_CAPTURED.load(std::sync::atomic::Ordering::Relaxed) {
+                unsafe { SetCapture(hwnd) };
+            }
             push_event(InputEvent::MouseButton {
                 button,
                 down: true,
@@ -396,7 +504,9 @@ unsafe extern "system" fn window_proc(
                 _ => MouseButton::X2,
             };
             let buttons = buttons_from_wparam(wparam);
-            if buttons == 0 {
+            // In UHID capture mode capture is held until explicitly
+            // released (Ctrl+Alt / focus loss), not per click.
+            if buttons == 0 && !MOUSE_CAPTURED.load(std::sync::atomic::Ordering::Relaxed) {
                 unsafe { ReleaseCapture() };
             }
             push_event(InputEvent::MouseButton {
@@ -437,6 +547,7 @@ unsafe extern "system" fn window_proc(
                 down: matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN),
                 repeat: (lparam & 0xffff) as u16,
                 extended: lparam & (1 << 24) != 0,
+                scancode: ((lparam >> 16) & 0xff) as u8,
             });
             // Let Alt+F4 etc. keep working through the default procedure.
             if message == WM_SYSKEYDOWN || message == WM_SYSKEYUP {
@@ -453,7 +564,53 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
+        WM_INPUT => {
+            // Relative motion for UHID mouse mode. Absolute devices
+            // (RDP, some tablets) are ignored: their coordinates are
+            // not deltas and would teleport the Android pointer.
+            unsafe {
+                let mut buffer = [0u8; 64];
+                let mut size = buffer.len() as u32;
+                let copied = GetRawInputData(
+                    lparam as *mut c_void,
+                    RID_INPUT,
+                    buffer.as_mut_ptr() as *mut c_void,
+                    &mut size,
+                    size_of::<RAWINPUTHEADER>() as u32,
+                );
+                if copied != u32::MAX && (copied as usize) >= size_of::<RAWINPUT>() {
+                    let raw = &*(buffer.as_ptr() as *const RAWINPUT);
+                    if raw.header.dwType == RIM_TYPEMOUSE {
+                        let mouse = raw.data.mouse;
+                        if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0
+                            && (mouse.lLastX != 0 || mouse.lLastY != 0)
+                        {
+                            push_event(InputEvent::MouseRelative {
+                                dx: mouse.lLastX,
+                                dy: mouse.lLastY,
+                            });
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            // Another window took capture (Alt+Tab etc.): restore the
+            // PC cursor immediately, tell the mapper to release UHID
+            // buttons. Note our own ReleaseCapture also lands here;
+            // set_mouse_capture is idempotent and CaptureLost with no
+            // capture is a no-op in the mapper.
+            // lparam is the window gaining capture; ignore our own.
+            if lparam != hwnd as LPARAM && MOUSE_CAPTURED.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                unsafe { set_mouse_capture(hwnd, false) };
+                push_event(InputEvent::CaptureLost);
+            }
+            0
+        }
         WM_KILLFOCUS => {
+            unsafe { set_mouse_capture(hwnd, false) };
             push_event(InputEvent::FocusLost);
             0
         }
@@ -467,7 +624,10 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                set_mouse_capture(hwnd, false);
+                PostQuitMessage(0);
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },

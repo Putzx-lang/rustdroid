@@ -23,6 +23,94 @@ fn parse_max_fps(value: &str) -> Result<f32, String> {
     Ok(fps)
 }
 
+/// How keyboard input reaches the device, mirroring scrcpy's
+/// `--keyboard` modes that this client implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum KeyboardMode {
+    /// Inject keycodes / Unicode text (default).
+    #[default]
+    Sdk,
+    /// Virtual physical HID keyboard via UHID (`-K` in scrcpy).
+    Uhid,
+}
+
+/// How mouse input reaches the device, mirroring scrcpy's `--mouse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum MouseMode {
+    /// Inject touch/scroll at the cursor position (default).
+    #[default]
+    Sdk,
+    /// Virtual physical HID mouse via UHID (`-M` in scrcpy): relative
+    /// motion, real Android pointer.
+    Uhid,
+}
+
+/// A `--new-display` request: virtual display size and/or density.
+/// Both may be absent, in which case the server uses the main display's
+/// size and density (upstream `parseNewDisplay` semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NewDisplay {
+    pub width: Option<u16>,
+    pub height: Option<u16>,
+    pub dpi: Option<u16>,
+}
+
+impl std::fmt::Display for NewDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let (Some(width), Some(height)) = (self.width, self.height) {
+            write!(f, "{width}x{height}")?;
+        }
+        if let Some(dpi) = self.dpi {
+            write!(f, "/{dpi}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Parse `1920x1080`, `1920x1080/180`, `/180`, or `` (server defaults),
+/// the same shapes upstream scrcpy accepts.
+pub fn parse_new_display(value: &str) -> Result<NewDisplay, String> {
+    let invalid = || {
+        format!(
+            "invalid new display: {value:?} (expected WIDTHxHEIGHT, WIDTHxHEIGHT/DPI, or /DPI, e.g. 1920x1080/180)"
+        )
+    };
+    if value.is_empty() {
+        return Ok(NewDisplay::default());
+    }
+    let mut parts = value.split('/');
+    let size_part = parts.next().unwrap_or("");
+    let dpi_part = parts.next();
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    let (width, height) = if size_part.is_empty() {
+        (None, None)
+    } else {
+        let (w, h) = size_part.split_once('x').ok_or_else(invalid)?;
+        let width: u16 = w.parse().map_err(|_| invalid())?;
+        let height: u16 = h.parse().map_err(|_| invalid())?;
+        if width == 0 || height == 0 {
+            return Err(invalid());
+        }
+        (Some(width), Some(height))
+    };
+    let dpi = match dpi_part {
+        None => None,
+        Some(part) => {
+            let dpi: u16 = part.parse().map_err(|_| invalid())?;
+            if dpi == 0 {
+                return Err(invalid());
+            }
+            Some(dpi)
+        }
+    };
+    if width.is_none() && dpi.is_none() {
+        return Err(invalid());
+    }
+    Ok(NewDisplay { width, height, dpi })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Renderer {
     /// Direct3D 11 if available, GDI otherwise.
@@ -124,6 +212,84 @@ pub struct Args {
     /// machine; raise it if audio crackles.
     #[arg(long, default_value_t = 30)]
     pub audio_buffer_ms: u32,
+
+    /// Keyboard input mode: sdk (inject, default) or uhid (virtual
+    /// physical HID keyboard, like scrcpy --keyboard=uhid).
+    #[arg(long, value_enum, default_value_t = KeyboardMode::Sdk)]
+    pub keyboard: KeyboardMode,
+
+    /// Same as --keyboard=uhid (scrcpy -K).
+    #[arg(short = 'K', conflicts_with = "keyboard")]
+    pub keyboard_uhid: bool,
+
+    /// Mouse input mode: sdk (inject touch, default) or uhid (virtual
+    /// physical HID mouse with relative motion and a real Android
+    /// pointer, like scrcpy --mouse=uhid). In UHID mode click the
+    /// picture to capture the mouse; Ctrl+Alt releases it.
+    #[arg(long, value_enum, default_value_t = MouseMode::Sdk)]
+    pub mouse: MouseMode,
+
+    /// Same as --mouse=uhid (scrcpy -M).
+    #[arg(short = 'M', conflicts_with = "mouse")]
+    pub mouse_uhid: bool,
+
+    /// Keep the device awake while plugged in (scrcpy --stay-awake).
+    /// Forwarded to the server as stay_awake=true; the device restores
+    /// its previous setting when the session ends.
+    #[arg(short = 'w', long)]
+    pub stay_awake: bool,
+
+    /// Create a new virtual display instead of mirroring the physical
+    /// one (scrcpy --new-display), e.g. --new-display=1920x1080/180.
+    /// Without a value the server uses the main display size/density.
+    /// Experimental: some devices (including the POCO this was tested
+    /// on with upstream scrcpy) show a black screen for virtual
+    /// displays. Not the default.
+    #[arg(
+        long,
+        value_parser = parse_new_display,
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = false
+    )]
+    pub new_display: Option<NewDisplay>,
+}
+
+impl Args {
+    pub fn keyboard_mode(&self) -> KeyboardMode {
+        if self.keyboard_uhid {
+            KeyboardMode::Uhid
+        } else {
+            self.keyboard
+        }
+    }
+
+    pub fn mouse_mode(&self) -> MouseMode {
+        if self.mouse_uhid {
+            MouseMode::Uhid
+        } else {
+            self.mouse
+        }
+    }
+
+    /// Reject combinations that cannot work, before touching the device.
+    pub fn validate(&self) -> Result<(), String> {
+        let uhid =
+            self.keyboard_mode() == KeyboardMode::Uhid || self.mouse_mode() == MouseMode::Uhid;
+        if uhid && self.no_control {
+            return Err("-K/-M (UHID input) need the control socket; drop --no-control".to_owned());
+        }
+        if uhid && self.no_window {
+            return Err("-K/-M (UHID input) need the window; drop --no-window".to_owned());
+        }
+        if self.keyboard_mode() == KeyboardMode::Uhid && self.raw_keys {
+            return Err(
+                "--raw-keys conflicts with UHID keyboard (-K): UHID already sends physical keys"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -173,5 +339,84 @@ mod tests {
         assert!((args.max_fps - 29.97).abs() < f32::EPSILON);
 
         assert!(Args::try_parse_from(["rustdroid", "--max-fps", "-30"]).is_err());
+    }
+
+    #[test]
+    fn uhid_aliases_and_long_forms() {
+        let args = Args::parse_from(["rustdroid", "-K", "-M", "--stay-awake"]);
+        assert_eq!(args.keyboard_mode(), KeyboardMode::Uhid);
+        assert_eq!(args.mouse_mode(), MouseMode::Uhid);
+        assert!(args.stay_awake);
+        assert!(args.validate().is_ok());
+
+        let args = Args::parse_from(["rustdroid", "--keyboard=uhid", "--mouse=uhid", "-w"]);
+        assert_eq!(args.keyboard_mode(), KeyboardMode::Uhid);
+        assert_eq!(args.mouse_mode(), MouseMode::Uhid);
+        assert!(args.stay_awake);
+
+        // Defaults stay on the inject path.
+        let args = Args::parse_from(["rustdroid"]);
+        assert_eq!(args.keyboard_mode(), KeyboardMode::Sdk);
+        assert_eq!(args.mouse_mode(), MouseMode::Sdk);
+        assert!(!args.stay_awake);
+        assert_eq!(args.new_display, None);
+
+        // -K together with an explicit mode is a conflict.
+        assert!(Args::try_parse_from(["rustdroid", "-K", "--keyboard=sdk"]).is_err());
+        assert!(Args::try_parse_from(["rustdroid", "--keyboard=aoa"]).is_err());
+    }
+
+    #[test]
+    fn uhid_validation_rejects_impossible_combinations() {
+        let args = Args::parse_from(["rustdroid", "-K", "--no-control"]);
+        assert!(args.validate().is_err());
+        let args = Args::parse_from(["rustdroid", "-M", "--no-window"]);
+        assert!(args.validate().is_err());
+        let args = Args::parse_from(["rustdroid", "-K", "--raw-keys"]);
+        assert!(args.validate().is_err());
+        // Mouse UHID alone with raw keys (SDK keyboard) is fine.
+        let args = Args::parse_from(["rustdroid", "-M", "--raw-keys"]);
+        assert!(args.validate().is_ok());
+    }
+
+    #[test]
+    fn parses_new_display_shapes() {
+        let args = Args::parse_from(["rustdroid", "--new-display=1920x1080/180"]);
+        assert_eq!(
+            args.new_display,
+            Some(NewDisplay {
+                width: Some(1920),
+                height: Some(1080),
+                dpi: Some(180)
+            })
+        );
+        assert_eq!(args.new_display.unwrap().to_string(), "1920x1080/180");
+
+        let args = Args::parse_from(["rustdroid", "--new-display=1920x1080"]);
+        assert_eq!(args.new_display.unwrap().to_string(), "1920x1080");
+
+        let args = Args::parse_from(["rustdroid", "--new-display=/240"]);
+        assert_eq!(args.new_display.unwrap().to_string(), "/240");
+
+        // Bare flag: server defaults, and following flags still parse.
+        let args = Args::parse_from(["rustdroid", "--new-display", "-K", "-M", "--stay-awake"]);
+        assert_eq!(args.new_display, Some(NewDisplay::default()));
+        assert_eq!(args.new_display.unwrap().to_string(), "");
+        assert_eq!(args.keyboard_mode(), KeyboardMode::Uhid);
+
+        for bad in [
+            "1920",
+            "0x1080",
+            "1920x0",
+            "1920x1080/0",
+            "1920x1080/180/2",
+            "x1080",
+            "/",
+        ] {
+            assert!(
+                Args::try_parse_from(["rustdroid", &format!("--new-display={bad}")]).is_err(),
+                "should reject {bad}"
+            );
+        }
     }
 }

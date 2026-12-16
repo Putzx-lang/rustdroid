@@ -56,6 +56,15 @@ pub fn build_shell_command(args: &Args, scid: u32) -> Vec<String> {
     if args.no_control {
         command.push("control=false".to_owned());
     }
+    // Key names verified in upstream v5.0.1 Options.java
+    // (case "stay_awake" / case "new_display"). UHID keyboard/mouse have
+    // no server option: they are control-socket messages from the client.
+    if args.stay_awake {
+        command.push("stay_awake=true".to_owned());
+    }
+    if let Some(new_display) = args.new_display {
+        command.push(format!("new_display={new_display}"));
+    }
     command.push(format!("max_size={}", args.max_size));
     command.push(format!("video_bit_rate={}", args.video_bit_rate));
     command.push(format!("max_fps={}", format_max_fps(args.max_fps)));
@@ -132,6 +141,26 @@ mod tests {
         assert!(command.contains(&"max_fps=29.97".to_owned()));
         assert_eq!(format_max_fps(0.0), "0");
         assert_eq!(format_max_fps(60.0), "60");
+    }
+
+    #[test]
+    fn passes_stay_awake_and_new_display() {
+        let command = build_shell_command(
+            &args(&["-K", "-M", "--stay-awake", "--new-display=1920x1080/180"]),
+            1,
+        );
+        assert!(command.contains(&"stay_awake=true".to_owned()));
+        assert!(command.contains(&"new_display=1920x1080/180".to_owned()));
+
+        // Absent by default; UHID adds no server option.
+        let command = build_shell_command(&args(&["-K", "-M"]), 1);
+        assert!(!command.iter().any(|a| a.starts_with("stay_awake")));
+        assert!(!command.iter().any(|a| a.starts_with("new_display")));
+        assert!(!command.iter().any(|a| a.contains("uhid")));
+
+        // Bare --new-display forwards the empty value (server defaults).
+        let command = build_shell_command(&args(&["--new-display"]), 1);
+        assert!(command.contains(&"new_display=".to_owned()));
     }
 
     #[test]

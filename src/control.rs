@@ -21,6 +21,10 @@ pub const TYPE_INJECT_SCROLL: u8 = 3;
 pub const TYPE_BACK_OR_SCREEN_ON: u8 = 4;
 pub const TYPE_GET_CLIPBOARD: u8 = 8;
 pub const TYPE_SET_CLIPBOARD: u8 = 9;
+// Enum order in upstream v5.0.1 control_msg.h.
+pub const TYPE_UHID_CREATE: u8 = 12;
+pub const TYPE_UHID_INPUT: u8 = 13;
+pub const TYPE_UHID_DESTROY: u8 = 14;
 
 pub const ACTION_DOWN: u8 = 0;
 pub const ACTION_UP: u8 = 1;
@@ -197,6 +201,40 @@ pub fn encode_set_clipboard(sequence: u64, paste: bool, text: &str) -> Vec<u8> {
     out
 }
 
+/// UHID_CREATE: type, id (u16 BE), vendor id (u16 BE), product id
+/// (u16 BE), name as tiny string (u8 length + UTF-8), report descriptor
+/// size (u16 BE), descriptor bytes. Layout from upstream v5.0.1
+/// `control_msg.c`; upstream sends vendor/product 0 and no name.
+pub fn encode_uhid_create(id: u16, report_desc: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + report_desc.len());
+    out.push(TYPE_UHID_CREATE);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // vendor id
+    out.extend_from_slice(&0u16.to_be_bytes()); // product id
+    out.push(0); // empty name (tiny string length)
+    out.extend_from_slice(&(report_desc.len() as u16).to_be_bytes());
+    out.extend_from_slice(report_desc);
+    out
+}
+
+/// UHID_INPUT: type, id (u16 BE), report size (u16 BE), report bytes.
+pub fn encode_uhid_input(id: u16, report: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + report.len());
+    out.push(TYPE_UHID_INPUT);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&(report.len() as u16).to_be_bytes());
+    out.extend_from_slice(report);
+    out
+}
+
+/// UHID_DESTROY: type, id (u16 BE).
+pub fn encode_uhid_destroy(id: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3);
+    out.push(TYPE_UHID_DESTROY);
+    out.extend_from_slice(&id.to_be_bytes());
+    out
+}
+
 /// A message from the device on the control socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceMessage {
@@ -295,6 +333,10 @@ struct QueueInner {
 struct QueuedMessage {
     bytes: Vec<u8>,
     is_move: bool,
+    /// UHID_CREATE / UHID_DESTROY: dropping one would desynchronize the
+    /// virtual device state, so these bypass the capacity limit (there
+    /// are at most two per device per session).
+    undroppable: bool,
 }
 
 const QUEUE_CAPACITY: usize = 256;
@@ -342,7 +384,11 @@ impl ControlQueue {
             }
         }
         if inner.messages.len() >= QUEUE_CAPACITY {
-            if let Some(pos) = inner.messages.iter().position(|m| m.is_move) {
+            if let Some(pos) = inner
+                .messages
+                .iter()
+                .position(|m| m.is_move && !m.undroppable)
+            {
                 inner.messages.remove(pos);
                 inner.dropped_moves += 1;
             } else {
@@ -350,7 +396,27 @@ impl ControlQueue {
                 return;
             }
         }
-        inner.messages.push_back(QueuedMessage { bytes, is_move });
+        inner.messages.push_back(QueuedMessage {
+            bytes,
+            is_move,
+            undroppable: false,
+        });
+        self.ready.notify_one();
+    }
+
+    /// Queue a message that must never be dropped (UHID_CREATE/DESTROY),
+    /// mirroring upstream `sc_control_msg_is_droppable`.
+    pub fn push_undroppable(&self, bytes: Vec<u8>) {
+        let mut inner = self.lock();
+        if inner.closed {
+            inner.rejected += 1;
+            return;
+        }
+        inner.messages.push_back(QueuedMessage {
+            bytes,
+            is_move: false,
+            undroppable: true,
+        });
         self.ready.notify_one();
     }
 
@@ -522,6 +588,57 @@ mod tests {
         assert_eq!(read_device_message(&mut cursor).unwrap(), None);
         let mut cursor = Cursor::new(vec![99]);
         assert!(read_device_message(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn uhid_messages_byte_exact() {
+        // CREATE keyboard (id 1): type 12, id, vendor 0, product 0,
+        // empty name, descriptor size, descriptor.
+        let desc = crate::uhid::KEYBOARD_REPORT_DESC;
+        let bytes = encode_uhid_create(crate::uhid::HID_ID_KEYBOARD, desc);
+        assert_eq!(bytes.len(), 10 + desc.len());
+        assert_eq!(
+            &bytes[..10],
+            &[12, 0, 1, 0, 0, 0, 0, 0, 0, desc.len() as u8]
+        );
+        assert_eq!(&bytes[10..], desc);
+
+        // CREATE mouse (id 2).
+        let desc = crate::uhid::MOUSE_REPORT_DESC;
+        let bytes = encode_uhid_create(crate::uhid::HID_ID_MOUSE, desc);
+        assert_eq!(
+            &bytes[..10],
+            &[12, 0, 2, 0, 0, 0, 0, 0, 0, desc.len() as u8]
+        );
+        assert_eq!(&bytes[10..], desc);
+
+        // INPUT: type 13, id, size, report.
+        assert_eq!(
+            encode_uhid_input(2, &[1, 5, 0xfc, 0, 0]),
+            vec![13, 0, 2, 0, 5, 1, 5, 0xfc, 0, 0]
+        );
+        assert_eq!(
+            encode_uhid_input(1, &[0x02, 0, 0x04, 0, 0, 0, 0, 0]),
+            vec![13, 0, 1, 0, 8, 0x02, 0, 0x04, 0, 0, 0, 0, 0]
+        );
+
+        // DESTROY: type 14, id.
+        assert_eq!(encode_uhid_destroy(1), vec![14, 0, 1]);
+        assert_eq!(encode_uhid_destroy(2), vec![14, 0, 2]);
+    }
+
+    #[test]
+    fn queue_never_drops_undroppable() {
+        let queue = ControlQueue::new();
+        for i in 0..QUEUE_CAPACITY {
+            queue.push(vec![i as u8], false);
+        }
+        queue.push_undroppable(vec![14, 0, 2]);
+        assert_eq!(queue.rejected(), 0);
+        for _ in 0..QUEUE_CAPACITY {
+            queue.pop();
+        }
+        assert_eq!(queue.pop(), Some(vec![14, 0, 2]));
     }
 
     #[test]

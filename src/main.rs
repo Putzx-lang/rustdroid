@@ -14,6 +14,7 @@ mod protocol;
 mod scale;
 mod server;
 mod stats;
+mod uhid;
 mod win32;
 mod yuv;
 
@@ -29,7 +30,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use adb::Adb;
-use cli::{Args, Renderer};
+use cli::{Args, KeyboardMode, MouseMode, Renderer};
 use control::ControlQueue;
 use ffi::Decoder;
 use input::{ControlAction, InputMapper};
@@ -64,6 +65,22 @@ impl Drop for Guard {
 }
 
 fn run(args: Args) -> Result<()> {
+    args.validate().map_err(anyhow::Error::msg)?;
+    if args.new_display.is_some() {
+        eprintln!(
+            "warning: --new-display is experimental; some devices (including POCO/Xiaomi) show a black screen for virtual displays"
+        );
+        if let Some(display) = args.new_display {
+            if let (Some(w), Some(h)) = (display.width, display.height) {
+                if args.max_size > 0 && w.max(h) > args.max_size {
+                    eprintln!(
+                        "warning: --max-size {} caps the {w}x{h} virtual display session; raise --max-size for full size",
+                        args.max_size
+                    );
+                }
+            }
+        }
+    }
     let adb = Adb::locate(args.adb.as_deref())?;
     let serial = adb.pick_device(args.serial.as_deref())?;
     let port = match args.port {
@@ -149,12 +166,39 @@ fn run(args: Args) -> Result<()> {
         std::thread::spawn(move || audio::run_audio(stream, opus, &stop, buffer_ms))
     });
 
-    let control = control_stream.map(|stream| start_control(stream));
+    if args.keyboard_mode() == KeyboardMode::Uhid {
+        println!("input  : keyboard UHID (virtual physical keyboard)");
+    }
+    if args.mouse_mode() == MouseMode::Uhid {
+        println!("input  : mouse UHID (click picture to capture, Ctrl+Alt releases)");
+    }
+    if args.stay_awake {
+        println!("power  : stay awake while plugged in");
+    }
+    if let Some(display) = args.new_display {
+        println!("display: new virtual display ({display})");
+    }
+    let control = control_stream.map(|stream| {
+        start_control(
+            stream,
+            args.keyboard_mode() == KeyboardMode::Uhid,
+            args.mouse_mode() == MouseMode::Uhid,
+        )
+    });
 
     let mut window = if args.no_window {
         None
     } else {
-        Some(Window::new("rustdroid", 432, 960)?)
+        // Landscape virtual displays get a landscape window instead of
+        // a small letterbox in the portrait default.
+        let (width, height) = match args.new_display {
+            Some(display) => match (display.width, display.height) {
+                (Some(w), Some(h)) => (u32::from(w), u32::from(h)),
+                _ => (432, 960),
+            },
+            None => (432, 960),
+        };
+        Some(Window::new("rustdroid", width, height)?)
     };
 
     let dump_frame = std::env::var_os("RUSTDROID_DUMP_FRAME").map(PathBuf::from);
@@ -203,16 +247,59 @@ struct ControlHandle {
     queue: Arc<ControlQueue>,
     device_rx: mpsc::Receiver<control::DeviceMessage>,
     shutdown: Option<TcpStream>,
-    writer: std::thread::JoinHandle<()>,
-    reader: std::thread::JoinHandle<()>,
+    writer: Option<std::thread::JoinHandle<()>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// UHID devices created on this socket, destroyed on exit.
+    uhid_ids: Vec<u16>,
+    uhid_destroyed: bool,
 }
 
-fn start_control(stream: TcpStream) -> ControlHandle {
+impl Drop for ControlHandle {
+    fn drop(&mut self) {
+        // Fallback for early-error paths that never reach
+        // finish_control: still destroy UHID devices and close the
+        // queue so the writer thread drains and exits. The server
+        // process is killed by Guard on every exit path, which also
+        // cleans up device-side, but a clean DESTROY is what lets the
+        // Android pointer state recover without a reboot.
+        if !self.uhid_destroyed {
+            for id in &self.uhid_ids {
+                self.queue
+                    .push_undroppable(control::encode_uhid_destroy(*id));
+            }
+            self.queue.close();
+        }
+    }
+}
+
+fn start_control(stream: TcpStream, keyboard_uhid: bool, mouse_uhid: bool) -> ControlHandle {
     let queue = Arc::new(ControlQueue::new());
+    // Create UHID devices exactly once, as the first control messages,
+    // before any input can be queued. Never recreated in a session:
+    // recreating a mouse device is exactly the kind of churn that can
+    // leave Android pointer state confused on Xiaomi devices.
+    let mut uhid_ids = Vec::new();
+    if keyboard_uhid {
+        queue.push_undroppable(control::encode_uhid_create(
+            uhid::HID_ID_KEYBOARD,
+            uhid::KEYBOARD_REPORT_DESC,
+        ));
+        uhid_ids.push(uhid::HID_ID_KEYBOARD);
+    }
+    if mouse_uhid {
+        queue.push_undroppable(control::encode_uhid_create(
+            uhid::HID_ID_MOUSE,
+            uhid::MOUSE_REPORT_DESC,
+        ));
+        uhid_ids.push(uhid::HID_ID_MOUSE);
+    }
     let shutdown = stream.try_clone().ok();
     let writer = {
         let queue = Arc::clone(&queue);
         let mut writer_stream = stream.try_clone().expect("clone control socket");
+        // Bound the exit-time drain: a dead tunnel must not hang exit
+        // forever while flushing the final UHID_DESTROY.
+        let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(5)));
         std::thread::spawn(move || {
             while let Some(bytes) = queue.pop() {
                 if let Err(err) = writer_stream.write_all(&bytes) {
@@ -246,8 +333,10 @@ fn start_control(stream: TcpStream) -> ControlHandle {
         queue,
         device_rx,
         shutdown,
-        writer,
-        reader,
+        writer: Some(writer),
+        reader: Some(reader),
+        uhid_ids,
+        uhid_destroyed: false,
     }
 }
 
@@ -470,7 +559,11 @@ fn read_video(
     let mut window_closed = false;
     let mut fps = FpsMeter::default();
     let mut present_stats = StageStats::default();
-    let mut mapper = InputMapper::new(args.raw_keys);
+    let mut mapper = InputMapper::new(
+        args.raw_keys,
+        args.keyboard_mode() == KeyboardMode::Uhid,
+        args.mouse_mode() == MouseMode::Uhid,
+    );
     let mut clipboard_sequence = 0u64;
     let mut last_sent_clipboard = String::new();
     let mut last_stats_print = Instant::now();
@@ -525,6 +618,15 @@ fn read_video(
                     &mut last_sent_clipboard,
                 );
             }
+            // One UHID mouse report batch per UI iteration.
+            let actions = mapper.flush_mouse();
+            dispatch_actions(
+                actions,
+                control.as_ref(),
+                window,
+                &mut clipboard_sequence,
+                &mut last_sent_clipboard,
+            );
             if let Some(control) = control.as_ref() {
                 while let Ok(message) = control.device_rx.try_recv() {
                     match message {
@@ -687,13 +789,27 @@ fn read_video(
     Ok(())
 }
 
-fn finish_control(control: ControlHandle) {
+fn finish_control(mut control: ControlHandle) {
+    // Destroy UHID devices after the mapper's release reports (already
+    // queued), then close and let the writer drain before shutting the
+    // socket down: shutting down first could eat the final DESTROY and
+    // leave Android pointer/keyboard state dangling.
+    for id in &control.uhid_ids {
+        control
+            .queue
+            .push_undroppable(control::encode_uhid_destroy(*id));
+    }
+    control.uhid_destroyed = true;
     control.queue.close();
+    if let Some(writer) = control.writer.take() {
+        let _ = writer.join();
+    }
     if let Some(handle) = &control.shutdown {
         let _ = handle.shutdown(std::net::Shutdown::Both);
     }
-    let _ = control.writer.join();
-    let _ = control.reader.join();
+    if let Some(reader) = control.reader.take() {
+        let _ = reader.join();
+    }
 }
 
 /// Execute translated input actions: queue control bytes, or bridge the
@@ -705,10 +821,19 @@ fn dispatch_actions(
     clipboard_sequence: &mut u64,
     last_sent_clipboard: &mut String,
 ) {
-    let Some(control) = control else {
-        return;
-    };
     for action in actions {
+        if let ControlAction::SetMouseCapture(capture) = action {
+            window.set_mouse_capture(capture);
+            if capture {
+                println!("mouse  : captured (Ctrl+Alt releases)");
+            } else {
+                println!("mouse  : released");
+            }
+            continue;
+        }
+        let Some(control) = control else {
+            continue;
+        };
         match action {
             ControlAction::Send { bytes, coalesce } => control.queue.push(bytes, coalesce),
             ControlAction::DeviceCopy { cut } => {
@@ -717,6 +842,7 @@ fn dispatch_actions(
                     false,
                 );
             }
+            ControlAction::SetMouseCapture(_) => unreachable!("handled above"),
             ControlAction::PasteFromPc => {
                 if let Some(text) = window.clipboard_text() {
                     if !text.is_empty() {

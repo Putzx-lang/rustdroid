@@ -11,6 +11,7 @@
 
 use crate::control::{self, keycode, meta};
 use crate::geometry::{self, Rect};
+use crate::uhid::{self, HidKey, KeyboardState, MouseState};
 use crate::win32::{InputEvent, MouseButton};
 
 /// What the UI loop should do with a translated event.
@@ -24,6 +25,8 @@ pub enum ControlAction {
     DeviceCopy { cut: bool },
     /// Ctrl+V: read the PC clipboard and set+paste it on the device.
     PasteFromPc,
+    /// Capture/release the PC mouse for UHID relative mode.
+    SetMouseCapture(bool),
 }
 
 const VK_BACK: u16 = 0x08;
@@ -162,10 +165,18 @@ pub struct InputMapper {
     /// Android keycodes currently held, so focus loss can release them.
     pressed_keys: Vec<u32>,
     raw_keys: bool,
+    keyboard_uhid: bool,
+    mouse_uhid: bool,
+    uhid_keyboard: KeyboardState,
+    uhid_mouse: MouseState,
+    /// UHID mouse capture is active (PC cursor hidden/clipped).
+    mouse_captured: bool,
+    /// Swallow the release of the click that started capture.
+    swallow_capture_click_up: bool,
 }
 
 impl InputMapper {
-    pub fn new(raw_keys: bool) -> Self {
+    pub fn new(raw_keys: bool, keyboard_uhid: bool, mouse_uhid: bool) -> Self {
         Self {
             screen_width: 0,
             screen_height: 0,
@@ -175,7 +186,70 @@ impl InputMapper {
             modifiers: Modifiers::default(),
             pressed_keys: Vec::new(),
             raw_keys,
+            keyboard_uhid,
+            mouse_uhid,
+            uhid_keyboard: KeyboardState::new(),
+            uhid_mouse: MouseState::new(),
+            mouse_captured: false,
+            swallow_capture_click_up: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn mouse_captured(&self) -> bool {
+        self.mouse_captured
+    }
+
+    fn uhid_keyboard_action(&self, report: [u8; uhid::KEYBOARD_REPORT_SIZE]) -> ControlAction {
+        ControlAction::Send {
+            bytes: control::encode_uhid_input(uhid::HID_ID_KEYBOARD, &report),
+            coalesce: false,
+        }
+    }
+
+    fn uhid_mouse_actions(
+        &self,
+        reports: Vec<[u8; uhid::MOUSE_REPORT_SIZE]>,
+    ) -> Vec<ControlAction> {
+        reports
+            .into_iter()
+            .map(|report| ControlAction::Send {
+                bytes: control::encode_uhid_input(uhid::HID_ID_MOUSE, &report),
+                // Relative reports must never replace each other.
+                coalesce: false,
+            })
+            .collect()
+    }
+
+    /// Flush accumulated UHID mouse motion. Called once per UI batch so
+    /// a high-polling-rate mouse becomes at most a few reports per
+    /// frame, with no delta lost.
+    pub fn flush_mouse(&mut self) -> Vec<ControlAction> {
+        if !self.mouse_uhid || !self.mouse_captured || !self.uhid_mouse.has_pending() {
+            return Vec::new();
+        }
+        let reports = self.uhid_mouse.flush(false);
+        self.uhid_mouse_actions(reports)
+    }
+
+    /// Release UHID mouse capture (Ctrl+Alt, focus/capture loss, exit):
+    /// buttons up on the device, PC cursor back. Never leaves the user
+    /// locked in or a button stuck on Android.
+    fn release_mouse_capture(&mut self) -> Vec<ControlAction> {
+        if !self.mouse_captured {
+            return Vec::new();
+        }
+        self.mouse_captured = false;
+        self.swallow_capture_click_up = false;
+        let mut actions = Vec::new();
+        if let Some(report) = self.uhid_mouse.release_all() {
+            actions.extend(self.uhid_mouse_actions(vec![report]));
+        } else {
+            // Still drop pending motion so it cannot jump on recapture.
+            self.uhid_mouse.release_all();
+        }
+        actions.push(ControlAction::SetMouseCapture(false));
+        actions
     }
 
     /// Update the video size / picture rectangle. Returns a CANCEL action
@@ -260,6 +334,14 @@ impl InputMapper {
                 delta_y,
                 buttons,
             } => {
+                if self.mouse_uhid {
+                    if !self.mouse_captured {
+                        return Vec::new();
+                    }
+                    self.uhid_mouse.add_wheel(delta_x, delta_y);
+                    let reports = self.uhid_mouse.flush(false);
+                    return self.uhid_mouse_actions(reports);
+                }
                 if !self.inside(x, y) {
                     return Vec::new();
                 }
@@ -284,12 +366,13 @@ impl InputMapper {
                 down,
                 repeat,
                 extended,
-            } => self.key(vk, down, repeat, extended),
+                scancode,
+            } => self.key(vk, down, repeat, extended, scancode),
             InputEvent::Char(ch) => {
                 // In raw-keys mode letters already went out as keycodes;
                 // text would double-type. Shortcut combos produce control
                 // chars, which the window layer already filters.
-                if self.raw_keys || self.modifiers.any_shortcut_modifier() {
+                if self.raw_keys || self.keyboard_uhid || self.modifiers.any_shortcut_modifier() {
                     return Vec::new();
                 }
                 let mut text = [0u8; 4];
@@ -299,6 +382,14 @@ impl InputMapper {
                 }]
             }
             InputEvent::FocusLost => self.release_all(),
+            InputEvent::MouseRelative { dx, dy } => {
+                if self.mouse_uhid && self.mouse_captured {
+                    self.uhid_mouse.add_motion(dx, dy);
+                }
+                // Emitted by flush_mouse() once per UI batch.
+                Vec::new()
+            }
+            InputEvent::CaptureLost => self.release_mouse_capture(),
         }
     }
 
@@ -309,6 +400,9 @@ impl InputMapper {
         x: i32,
         y: i32,
     ) -> Vec<ControlAction> {
+        if self.mouse_uhid {
+            return self.uhid_mouse_button(button, down, x, y);
+        }
         match button {
             MouseButton::Left => {
                 if down {
@@ -359,7 +453,45 @@ impl InputMapper {
         }
     }
 
+    fn uhid_mouse_button(
+        &mut self,
+        button: MouseButton,
+        down: bool,
+        x: i32,
+        y: i32,
+    ) -> Vec<ControlAction> {
+        if !self.mouse_captured {
+            // First left click on the picture captures the mouse; the
+            // click itself is swallowed so it does not also click on
+            // Android. Clicks on the letterbox bars do nothing.
+            if down && button == MouseButton::Left && self.inside(x, y) {
+                self.mouse_captured = true;
+                self.swallow_capture_click_up = true;
+                return vec![ControlAction::SetMouseCapture(true)];
+            }
+            return Vec::new();
+        }
+        if !down && button == MouseButton::Left && self.swallow_capture_click_up {
+            self.swallow_capture_click_up = false;
+            return Vec::new();
+        }
+        let bit = match button {
+            MouseButton::Left => uhid::button::LEFT,
+            MouseButton::Right => uhid::button::RIGHT,
+            MouseButton::Middle => uhid::button::MIDDLE,
+            MouseButton::X1 => uhid::button::X1,
+            MouseButton::X2 => uhid::button::X2,
+        };
+        let reports = self.uhid_mouse.set_button(bit, down);
+        self.uhid_mouse_actions(reports)
+    }
+
     fn mouse_move(&mut self, x: i32, y: i32, buttons: u32) -> Vec<ControlAction> {
+        if self.mouse_uhid {
+            // Relative Raw Input drives the Android pointer; absolute
+            // moves would double-count and stop at the window edge.
+            return Vec::new();
+        }
         if self.touch_down {
             if buttons & 1 == 0 {
                 // The button was released outside our capture: end the
@@ -418,8 +550,39 @@ impl InputMapper {
         true
     }
 
-    fn key(&mut self, vk: u16, down: bool, repeat: u16, _extended: bool) -> Vec<ControlAction> {
-        if self.update_modifier(vk, down) {
+    fn key(
+        &mut self,
+        vk: u16,
+        down: bool,
+        repeat: u16,
+        extended: bool,
+        scancode: u8,
+    ) -> Vec<ControlAction> {
+        let is_modifier = self.update_modifier(vk, down);
+
+        // Ctrl+Alt releases UHID mouse capture. Checked before anything
+        // is forwarded so the combination itself never reaches Android
+        // as a stuck modifier: release_all below clears held keys.
+        if self.mouse_uhid
+            && self.mouse_captured
+            && down
+            && self.modifiers.ctrl()
+            && self.modifiers.alt()
+        {
+            let mut actions = self.release_mouse_capture();
+            if self.keyboard_uhid {
+                if let Some(report) = self.uhid_keyboard.release_all() {
+                    actions.push(self.uhid_keyboard_action(report));
+                }
+            }
+            return actions;
+        }
+
+        if self.keyboard_uhid {
+            return self.uhid_key(vk, down, repeat, extended, scancode);
+        }
+
+        if is_modifier {
             return Vec::new();
         }
 
@@ -473,6 +636,44 @@ impl InputMapper {
         }
     }
 
+    fn uhid_key(
+        &mut self,
+        vk: u16,
+        down: bool,
+        repeat: u16,
+        extended: bool,
+        scancode: u8,
+    ) -> Vec<ControlAction> {
+        // Clipboard bridge stays, as in SDK mode: Ctrl+C/X/V talk to the
+        // PC clipboard instead of reaching Android as plain keys. This
+        // is the one deliberate exception to "physical keyboard".
+        if down && self.modifiers.ctrl() && !self.modifiers.alt() {
+            match vk {
+                0x43 => return vec![ControlAction::DeviceCopy { cut: false }],
+                0x58 => return vec![ControlAction::DeviceCopy { cut: true }],
+                0x56 => return vec![ControlAction::PasteFromPc],
+                _ => {}
+            }
+        }
+        // Android repeats held HID keys itself; repeat events would
+        // only resend the identical report.
+        if down && repeat > 1 {
+            return Vec::new();
+        }
+        let Some(key) =
+            uhid::hid_key_from_scancode(scancode, extended).or_else(|| uhid::hid_key_from_vk(vk))
+        else {
+            return Vec::new();
+        };
+        let report = match key {
+            HidKey::Modifier(bit) => self.uhid_keyboard.set_modifier(bit, down),
+            HidKey::Usage(usage) => self.uhid_keyboard.set_key(usage, down),
+        };
+        report
+            .map(|report| vec![self.uhid_keyboard_action(report)])
+            .unwrap_or_default()
+    }
+
     /// Focus loss / shutdown: never leave a finger or key stuck on the
     /// phone.
     pub fn release_all(&mut self) -> Vec<ControlAction> {
@@ -495,6 +696,19 @@ impl InputMapper {
                 bytes: control::encode_keycode(control::ACTION_UP, keycode, 0, 0),
                 coalesce: false,
             });
+        }
+        if self.keyboard_uhid {
+            if let Some(report) = self.uhid_keyboard.release_all() {
+                actions.push(self.uhid_keyboard_action(report));
+            }
+        }
+        if self.mouse_uhid {
+            actions.extend(self.release_mouse_capture());
+            // Buttons held without capture (should not happen) still
+            // get released on the device.
+            if let Some(report) = self.uhid_mouse.release_all() {
+                actions.extend(self.uhid_mouse_actions(vec![report]));
+            }
         }
         self.modifiers.clear();
         actions
@@ -561,7 +775,7 @@ mod tests {
     use super::*;
 
     fn mapper() -> InputMapper {
-        let mut mapper = InputMapper::new(false);
+        let mut mapper = InputMapper::new(false, false, false);
         mapper.set_geometry(460, 1024, geometry::fit_rect(460, 1024, 460, 1024));
         mapper
     }
@@ -597,7 +811,7 @@ mod tests {
 
     #[test]
     fn click_on_letterbox_bar_is_ignored() {
-        let mut mapper = InputMapper::new(false);
+        let mut mapper = InputMapper::new(false, false, false);
         mapper.set_geometry(460, 1024, geometry::fit_rect(1280, 720, 460, 1024));
         let actions = mapper.handle(InputEvent::MouseButton {
             button: MouseButton::Left,
@@ -683,7 +897,8 @@ mod tests {
                     vk: 0x41,
                     down: true,
                     repeat: 1,
-                    extended: false
+                    extended: false,
+                    scancode: 0
                 })
                 .is_empty()
         );
@@ -695,6 +910,7 @@ mod tests {
             down: true,
             repeat: 1,
             extended: false,
+            scancode: 0,
         });
         let bytes = send_bytes(&back);
         assert_eq!(bytes[0], control::TYPE_INJECT_KEYCODE);
@@ -712,13 +928,15 @@ mod tests {
             down: true,
             repeat: 1,
             extended: false,
+            scancode: 0,
         });
         assert_eq!(
             mapper.handle(InputEvent::Key {
                 vk: 0x43,
                 down: true,
                 repeat: 1,
-                extended: false
+                extended: false,
+                scancode: 0
             }),
             vec![ControlAction::DeviceCopy { cut: false }]
         );
@@ -727,7 +945,8 @@ mod tests {
                 vk: 0x56,
                 down: true,
                 repeat: 1,
-                extended: false
+                extended: false,
+                scancode: 0
             }),
             vec![ControlAction::PasteFromPc]
         );
@@ -737,6 +956,7 @@ mod tests {
             down: true,
             repeat: 1,
             extended: false,
+            scancode: 0,
         });
         let bytes = send_bytes(&actions);
         let metastate = u32::from_be_bytes(bytes[10..14].try_into().unwrap());
@@ -759,6 +979,7 @@ mod tests {
             down: true,
             repeat: 1,
             extended: false,
+            scancode: 0,
         });
         let actions = mapper.handle(InputEvent::FocusLost);
         assert_eq!(actions.len(), 2);
@@ -784,13 +1005,14 @@ mod tests {
 
     #[test]
     fn raw_keys_mode_sends_letter_keycodes() {
-        let mut mapper = InputMapper::new(true);
+        let mut mapper = InputMapper::new(true, false, false);
         mapper.set_geometry(460, 1024, geometry::fit_rect(460, 1024, 460, 1024));
         let actions = mapper.handle(InputEvent::Key {
             vk: 0x57, // W
             down: true,
             repeat: 1,
             extended: false,
+            scancode: 0,
         });
         let bytes = send_bytes(&actions);
         assert_eq!(
@@ -798,5 +1020,128 @@ mod tests {
             29 + 22 // KEYCODE_W
         );
         assert!(mapper.handle(InputEvent::Char('w')).is_empty());
+    }
+    fn uhid_mapper() -> InputMapper {
+        let mut mapper = InputMapper::new(false, true, true);
+        mapper.set_geometry(460, 1024, geometry::fit_rect(460, 1024, 460, 1024));
+        mapper
+    }
+
+    fn key_event(vk: u16, down: bool, scancode: u8) -> InputEvent {
+        InputEvent::Key {
+            vk,
+            down,
+            repeat: 1,
+            extended: false,
+            scancode,
+        }
+    }
+
+    #[test]
+    fn uhid_keyboard_sends_hid_reports_not_text() {
+        let mut mapper = uhid_mapper();
+        // Shift (scancode 0x2a) then A (0x1e).
+        let actions = mapper.handle(key_event(VK_LSHIFT, true, 0x2a));
+        assert_eq!(
+            send_bytes(&actions),
+            vec![13, 0, 1, 0, 8, 0x02, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let actions = mapper.handle(key_event(0x41, true, 0x1e));
+        assert_eq!(
+            send_bytes(&actions),
+            vec![13, 0, 1, 0, 8, 0x02, 0, 0x04, 0, 0, 0, 0, 0]
+        );
+        // Char events never double-type in UHID mode.
+        assert!(mapper.handle(InputEvent::Char('A')).is_empty());
+        // Esc is a real HID Escape (0x29), not Android Back.
+        let actions = mapper.handle(key_event(VK_ESCAPE, true, 0x01));
+        assert_eq!(send_bytes(&actions)[8], 0x29);
+        // Focus loss releases everything with one empty report.
+        let actions = mapper.handle(InputEvent::FocusLost);
+        assert_eq!(
+            send_bytes(&actions),
+            vec![13, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn uhid_mouse_capture_click_motion_and_release() {
+        let mut mapper = uhid_mapper();
+        // Motion before capture is ignored; first click only captures.
+        mapper.handle(InputEvent::MouseRelative { dx: 50, dy: 50 });
+        assert!(mapper.flush_mouse().is_empty());
+        let actions = mapper.handle(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 230,
+            y: 512,
+            buttons: 1,
+        });
+        assert_eq!(actions, vec![ControlAction::SetMouseCapture(true)]);
+        // The capture click's release is swallowed.
+        assert!(
+            mapper
+                .handle(InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    x: 230,
+                    y: 512,
+                    buttons: 0,
+                })
+                .is_empty()
+        );
+        // Relative motion accumulates and flushes as one report.
+        mapper.handle(InputEvent::MouseRelative { dx: 5, dy: -4 });
+        mapper.handle(InputEvent::MouseRelative { dx: 3, dy: 1 });
+        let actions = mapper.flush_mouse();
+        assert_eq!(send_bytes(&actions), vec![13, 0, 2, 0, 5, 0, 8, 0xfd, 0, 0]);
+        // Right button is a real HID button, not Back.
+        let actions = mapper.handle(InputEvent::MouseButton {
+            button: MouseButton::Right,
+            down: true,
+            x: 230,
+            y: 512,
+            buttons: 2,
+        });
+        assert_eq!(send_bytes(&actions), vec![13, 0, 2, 0, 5, 2, 0, 0, 0, 0]);
+        // Wheel is a HID wheel report.
+        let actions = mapper.handle(InputEvent::Wheel {
+            x: 230,
+            y: 512,
+            delta_x: 0,
+            delta_y: -120,
+            buttons: 2,
+        });
+        assert_eq!(send_bytes(&actions), vec![13, 0, 2, 0, 5, 2, 0, 0, 0xff, 0]);
+        // Ctrl+Alt releases capture and un-sticks buttons/modifiers.
+        mapper.handle(key_event(VK_LCONTROL, true, 0x1d));
+        let actions = mapper.handle(key_event(VK_LMENU, true, 0x38));
+        assert!(actions.contains(&ControlAction::SetMouseCapture(false)));
+        assert!(!mapper.mouse_captured());
+        // Empty mouse + empty keyboard reports were sent.
+        let sent: Vec<Vec<u8>> = actions
+            .iter()
+            .filter_map(|a| match a {
+                ControlAction::Send { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(sent.contains(&vec![13, 0, 2, 0, 5, 0, 0, 0, 0, 0]));
+        assert!(sent.contains(&vec![13, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn uhid_mouse_click_on_letterbox_does_not_capture() {
+        let mut mapper = InputMapper::new(false, false, true);
+        mapper.set_geometry(460, 1024, geometry::fit_rect(1280, 720, 460, 1024));
+        let actions = mapper.handle(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 10,
+            y: 360,
+            buttons: 1,
+        });
+        assert!(actions.is_empty());
+        assert!(!mapper.mouse_captured());
     }
 }

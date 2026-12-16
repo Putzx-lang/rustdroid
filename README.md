@@ -17,9 +17,11 @@
 | Connection (adb, server push/launch, tunnel, handshake) | done, verified on a real device |
 | Video H.264 decode + latest-frame pipeline | done, verified on a real device |
 | Rendering: Direct3D 11 YUV shader, GDI fallback, letterbox | implemented, pending device verification |
-| Control: touch, scroll, keyboard, clipboard | implemented, pending device verification |
+| Control: touch, scroll, keyboard, clipboard | implemented, verified on a real device |
+| Control: UHID physical keyboard/mouse (`-K`/`-M`), `--stay-awake` | implemented, pending device verification |
+| Virtual display (`--new-display`) | experimental pass-through, black screen on some devices |
 | Audio: Opus decode + WASAPI playback | implemented, pending device verification |
-| Camera, virtual display, recording, OTG, gamepad, file drag-drop | not implemented |
+| Camera, recording, OTG, gamepad, file drag-drop | not implemented |
 
 ## Requirements
 
@@ -43,6 +45,8 @@ cargo run --release -- --serial <adb-serial>
 cargo run --release -- --max-size 1280 --video-bit-rate 6000000 --max-fps 60
 cargo run --release -- --max-fps 30 --no-audio   # weakest machines
 cargo run --release -- --no-window --duration 5   # packet stats only
+# Physical keyboard/mouse (UHID) + stay awake, like scrcpy -K -M --stay-awake:
+cargo run --release -- --adb D:\adb\adb.exe --max-size 1600 --video-bit-rate 8000000 --max-fps 60 --audio-buffer-ms 45 -K -M --stay-awake
 ```
 
 The defaults are tuned for low latency on a weak laptop, not for maximum
@@ -76,6 +80,10 @@ report, together with that stats line.
 | `--no-window` | decode nothing, print packet statistics only |
 | `--port` | fixed local port for the `adb forward` tunnel |
 | `--duration` | stop after N seconds |
+| `-K`, `--keyboard=uhid` | virtual physical HID keyboard (default `--keyboard=sdk` inject) |
+| `-M`, `--mouse=uhid` | virtual physical HID mouse, relative motion, real Android pointer (default `--mouse=sdk` inject) |
+| `-w`, `--stay-awake` | keep the device awake while plugged in |
+| `--new-display[=WxH[/DPI]]` | experimental virtual display, e.g. `--new-display=1920x1080/180` |
 
 Close the window to stop the session; the server process and `adb forward`
 rule are cleaned up on exit, including when the device disconnects.
@@ -94,6 +102,43 @@ rule are cleaned up on exit, including when the device disconnects.
 | Ctrl+C / Ctrl+X | copy/cut on device, mirrored to the PC clipboard |
 | Ctrl+V | paste the PC clipboard on the device |
 
+### UHID physical input (`-K` / `-M`)
+
+Like scrcpy `-K -M`, the PC keyboard/mouse become virtual physical HID
+devices on Android (UHID), instead of injected touch/keycode events.
+Keyboard keys are sent by physical position (scancode), so Android
+applies its own layout; Esc is a real Escape, and right/middle/X1/X2
+mouse buttons are real buttons, not Back/Home shortcuts. Ctrl+C/X/V
+still bridge the PC clipboard.
+
+Mouse capture: click the picture once to capture (that click is not
+sent to Android); the PC cursor hides and motion drives the Android
+pointer. **Ctrl+Alt releases capture.** Focus loss (Alt+Tab), capture
+loss, and closing the window also release it and un-stick all
+buttons/keys. UHID devices are created exactly once per session and
+destroyed on clean exit.
+
+Known Xiaomi/POCO issue: with upstream scrcpy, the Android pointer can
+disappear after an app (e.g. Minecraft PE) captures it, while motion
+still works, recovering only after reboot
+([Genymobile/scrcpy#6133](https://github.com/Genymobile/scrcpy/issues/6133)).
+That happens with AOA hardware mice too, so it is in the device input
+stack, not the report descriptor. rustdroid uses the identical
+upstream descriptor, creates the device once, never sends malformed
+reports, and destroys it cleanly; if the pointer still vanishes on
+your device, exit cleanly (close the window), and if it does not
+recover, reboot the phone and use the default SDK inject mode (no
+`-M`) as the fallback.
+
+### Virtual display (`--new-display`, experimental)
+
+`--new-display=1920x1080/180` forwards `new_display=1920x1080/180` to
+the server (same option upstream scrcpy uses). It is **not** the
+default: on the POCO this was developed against, upstream scrcpy
+showed only a black screen for a virtual display, so expect the same
+until proven otherwise on your device. Note `--max-size` still caps
+the streamed session size.
+
 The picture is letterboxed (aspect ratio preserved) when the window is
 resized or the phone rotates; clicks on the black bars are ignored, and a
 drag that leaves the picture still ends cleanly.
@@ -109,6 +154,13 @@ drag that leaves the picture still ends cleanly.
   into `third_party\ffmpeg\bin\`, or set `RUSTDROID_FFMPEG_DIR`.
 - **Cargo not found in the Git/MSYS2 terminal** — use PowerShell, where the
   MSVC Rust toolchain is on `PATH`.
+- **Android pointer invisible in `-M` mode** — see the Xiaomi note
+  under UHID above. Release capture with Ctrl+Alt, close the window
+  cleanly, reboot the phone if the pointer does not come back, and
+  fall back to the default inject mouse (drop `-M`).
+- **Black screen with `--new-display`** — known on some
+  Xiaomi/POCO devices even with upstream scrcpy; drop the flag to
+  mirror the physical display.
 - **Still laggy** — try `--max-fps 30 --no-audio`, then
   `--renderer gdi` to compare, and `--no-vsync`. Send the 5-second stats
   lines and the exit statistics when reporting it.
@@ -138,7 +190,7 @@ to a 30 ms target queue instead of keeping it full. Control input runs on its ow
 coalescing, so input can never stall video, and touch/key state is released
 on focus loss, rotation, and exit.
 
-Not implemented yet: camera source, virtual displays, recording, OTG/HID,
+Not implemented yet: camera source, recording, OTG/HID,
 gamepad, and drag-and-drop file transfer.
 
 ## License
