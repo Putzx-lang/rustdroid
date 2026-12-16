@@ -1,0 +1,12 @@
+[package]
+name = "rustdroid"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Android screen mirroring and control over ADB, reimplemented in Rust"
+repository = "https://github.com/Putzx-lang/rustdroid"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
