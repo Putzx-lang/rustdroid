@@ -1,0 +1,80 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release
+        shell: pwsh
+        run: cargo build --release --locked
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $name = "rustdroid-v$version-windows-x86_64"
+          New-Item -ItemType Directory -Force "dist/$name/vendor" | Out-Null
+          New-Item -ItemType Directory -Force "dist/$name/third_party/ffmpeg/bin" | Out-Null
+          Copy-Item target/release/rustdroid.exe "dist/$name/"
+          Copy-Item vendor/scrcpy-server.jar "dist/$name/vendor/"
+          Copy-Item README.md, LICENSE, NOTICE "dist/$name/"
+          if (Test-Path third_party/README.md) { Copy-Item third_party/README.md "dist/$name/third_party/" }
+          @"
+          rustdroid v$version (Windows x86_64)
+
+          1. Copy the FFmpeg DLLs from an official scrcpy Windows release
+             (https://github.com/Genymobile/scrcpy/releases) into
+             third_party\ffmpeg\bin\ next to rustdroid.exe:
+             avcodec-63.dll, avformat-63.dll, avutil-61.dll,
+             swresample-7.dll (and any other av*.dll). They are not
+             bundled with rustdroid.
+          2. Install Android platform-tools (adb) and enable USB
+             debugging on the phone.
+          3. Run: .\rustdroid.exe --adb D:\adb\adb.exe
+             Game preset: .\rustdroid.exe --adb D:\adb\adb.exe --max-size 1600 --video-bit-rate 8000000 --max-fps 60 --audio-buffer-ms 45 -K -M --stay-awake
+          "@ | Set-Content "dist/$name/INSTALL.txt"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZIP=dist/$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v$env:VERSION"
+          $notes = @"
+          ## rustdroid $tag
+
+          Low-latency Android mirroring and control over ADB, in Rust.
+          Built for weak laptops: latest-frame-only pipeline, Direct3D 11
+          rendering with GDI fallback, SDK inject input plus UHID physical
+          keyboard/mouse (-K/-M), clipboard, and Opus/WASAPI audio.
+
+          ### Install
+          Download the zip, extract it, copy the FFmpeg DLLs from an
+          official scrcpy Windows release into third_party\ffmpeg\bin\
+          (see INSTALL.txt in the zip; DLLs are not bundled), then run
+          .\rustdroid.exe --adb D:\adb\adb.exe
+
+          ### Known limitations
+          Windows x86_64 only. On some Xiaomi/POCO devices the Android
+          pointer disappears in -M mode (device input-stack bug, same as
+          upstream scrcpy; reboot restores it). Virtual display is
+          experimental and may stay windowed. No camera, recording, OTG,
+          gamepad, or drag-and-drop yet. Default logs mask the device
+          serial; pass --verbose for diagnostics.
+          "@
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $env:ZIP --clobber
+          } else {
+            gh release create $tag $env:ZIP --title "rustdroid $tag" --notes $notes
+          }
