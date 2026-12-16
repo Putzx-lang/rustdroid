@@ -1,0 +1,8 @@
+# Rust build output
+/target
+
+# Local agent tooling (OpenCode skills)
+/.opencode/
+
+# Temporary design assets
+/.AssetSementara/

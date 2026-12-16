@@ -1,0 +1,12 @@
+Rustdroid
+Copyright 2026 Putzx-lang
+
+This product includes software developed at
+Genymobile (https://www.genymobile.com) as part of the
+scrcpy project (https://github.com/Genymobile/scrcpy),
+licensed under the Apache License, Version 2.0.
+
+Rustdroid is an independent reimplementation of the scrcpy protocol in Rust.
+It contains no scrcpy source code. If a prebuilt scrcpy-server artifact is
+redistributed under vendor/, the corresponding upstream LICENSE and NOTICE
+files are included alongside it.
