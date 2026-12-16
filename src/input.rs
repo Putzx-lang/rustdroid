@@ -10,6 +10,7 @@
 //! Android keycodes for games that need key hold/repeat semantics.
 
 use crate::control::{self, keycode, meta};
+use crate::cursor::CursorTracker;
 use crate::geometry::{self, Rect};
 use crate::uhid::{self, HidKey, KeyboardState, MouseState};
 use crate::win32::{InputEvent, MouseButton};
@@ -173,10 +174,20 @@ pub struct InputMapper {
     mouse_captured: bool,
     /// Swallow the release of the click that started capture.
     swallow_capture_click_up: bool,
+    /// Synthetic cursor estimate for devices where the Android
+    /// pointer stays invisible in UHID mode (see cursor.rs).
+    cursor_overlay: bool,
+    cursor: CursorTracker,
 }
 
 impl InputMapper {
-    pub fn new(raw_keys: bool, keyboard_uhid: bool, mouse_uhid: bool) -> Self {
+    pub fn new(
+        raw_keys: bool,
+        keyboard_uhid: bool,
+        mouse_uhid: bool,
+        cursor_overlay: bool,
+        cursor_sensitivity: f32,
+    ) -> Self {
         Self {
             screen_width: 0,
             screen_height: 0,
@@ -192,7 +203,18 @@ impl InputMapper {
             uhid_mouse: MouseState::new(),
             mouse_captured: false,
             swallow_capture_click_up: false,
+            cursor_overlay,
+            cursor: CursorTracker::new(cursor_sensitivity),
         }
+    }
+
+    /// Synthetic cursor tip in window coordinates, when it should be
+    /// drawn: UHID mouse captured and overlay enabled.
+    pub fn cursor_overlay_pos(&self) -> Option<(i32, i32)> {
+        if !self.mouse_uhid || !self.mouse_captured || !self.cursor_overlay {
+            return None;
+        }
+        self.rect.map(|rect| self.cursor.window_pos(rect))
     }
 
     #[cfg(test)]
@@ -385,6 +407,9 @@ impl InputMapper {
             InputEvent::MouseRelative { dx, dy } => {
                 if self.mouse_uhid && self.mouse_captured {
                     self.uhid_mouse.add_motion(dx, dy);
+                    // Same deltas drive the synthetic cursor estimate.
+                    self.cursor
+                        .apply_delta(dx, dy, self.screen_width, self.screen_height);
                 }
                 // Emitted by flush_mouse() once per UI batch.
                 Vec::new()
@@ -467,6 +492,10 @@ impl InputMapper {
             if down && button == MouseButton::Left && self.inside(x, y) {
                 self.mouse_captured = true;
                 self.swallow_capture_click_up = true;
+                // Real pointer position is unknown on capture; the
+                // estimate starts from the middle (Ctrl+Shift+R
+                // recenters it later if it drifts).
+                self.cursor.reset_center();
                 return vec![ControlAction::SetMouseCapture(true)];
             }
             return Vec::new();
@@ -576,6 +605,23 @@ impl InputMapper {
                 }
             }
             return actions;
+        }
+
+        // Ctrl+Shift+R recenters the synthetic cursor while captured.
+        // Intercepted before forwarding (like Ctrl+Alt above, which
+        // cannot be extended into a chord because it releases on the
+        // second modifier). The matching key-up is harmless: the key
+        // was never pressed on the device.
+        if self.mouse_uhid
+            && self.mouse_captured
+            && down
+            && vk == 0x52 // R
+            && self.modifiers.ctrl()
+            && self.modifiers.shift()
+            && !self.modifiers.alt()
+        {
+            self.cursor.reset_center();
+            return Vec::new();
         }
 
         if self.keyboard_uhid {
@@ -775,7 +821,7 @@ mod tests {
     use super::*;
 
     fn mapper() -> InputMapper {
-        let mut mapper = InputMapper::new(false, false, false);
+        let mut mapper = InputMapper::new(false, false, false, true, 1.0);
         mapper.set_geometry(460, 1024, geometry::fit_rect(460, 1024, 460, 1024));
         mapper
     }
@@ -811,7 +857,7 @@ mod tests {
 
     #[test]
     fn click_on_letterbox_bar_is_ignored() {
-        let mut mapper = InputMapper::new(false, false, false);
+        let mut mapper = InputMapper::new(false, false, false, true, 1.0);
         mapper.set_geometry(460, 1024, geometry::fit_rect(1280, 720, 460, 1024));
         let actions = mapper.handle(InputEvent::MouseButton {
             button: MouseButton::Left,
@@ -1005,7 +1051,7 @@ mod tests {
 
     #[test]
     fn raw_keys_mode_sends_letter_keycodes() {
-        let mut mapper = InputMapper::new(true, false, false);
+        let mut mapper = InputMapper::new(true, false, false, true, 1.0);
         mapper.set_geometry(460, 1024, geometry::fit_rect(460, 1024, 460, 1024));
         let actions = mapper.handle(InputEvent::Key {
             vk: 0x57, // W
@@ -1022,7 +1068,7 @@ mod tests {
         assert!(mapper.handle(InputEvent::Char('w')).is_empty());
     }
     fn uhid_mapper() -> InputMapper {
-        let mut mapper = InputMapper::new(false, true, true);
+        let mut mapper = InputMapper::new(false, true, true, true, 1.0);
         mapper.set_geometry(460, 1024, geometry::fit_rect(460, 1024, 460, 1024));
         mapper
     }
@@ -1132,7 +1178,7 @@ mod tests {
 
     #[test]
     fn uhid_mouse_click_on_letterbox_does_not_capture() {
-        let mut mapper = InputMapper::new(false, false, true);
+        let mut mapper = InputMapper::new(false, false, true, true, 1.0);
         mapper.set_geometry(460, 1024, geometry::fit_rect(1280, 720, 460, 1024));
         let actions = mapper.handle(InputEvent::MouseButton {
             button: MouseButton::Left,
@@ -1143,5 +1189,49 @@ mod tests {
         });
         assert!(actions.is_empty());
         assert!(!mapper.mouse_captured());
+    }
+    #[test]
+    fn cursor_overlay_tracks_capture_motion_and_reset() {
+        let mut mapper = uhid_mapper();
+        // Not drawn before capture.
+        assert_eq!(mapper.cursor_overlay_pos(), None);
+        mapper.handle(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 230,
+            y: 512,
+            buttons: 1,
+        });
+        // Starts at the picture center (460x1024 session, exact fit).
+        assert_eq!(mapper.cursor_overlay_pos(), Some((230, 512)));
+        mapper.handle(InputEvent::MouseRelative { dx: 46, dy: -102 });
+        let (x, y) = mapper.cursor_overlay_pos().unwrap();
+        assert!((x - 276).abs() <= 1, "x={x}");
+        assert!((y - 410).abs() <= 2, "y={y}");
+        // Ctrl+Shift+R recenters and is not forwarded to Android.
+        mapper.handle(key_event(VK_LCONTROL, true, 0x1d));
+        mapper.handle(key_event(VK_LSHIFT, true, 0x2a));
+        let actions = mapper.handle(key_event(0x52, true, 0x13)); // R
+        assert!(actions.is_empty());
+        assert_eq!(mapper.cursor_overlay_pos(), Some((230, 512)));
+        assert!(mapper.mouse_captured());
+        // Release hides the overlay again.
+        mapper.handle(InputEvent::CaptureLost);
+        assert_eq!(mapper.cursor_overlay_pos(), None);
+    }
+
+    #[test]
+    fn cursor_overlay_can_be_disabled() {
+        let mut mapper = InputMapper::new(false, true, true, false, 1.0);
+        mapper.set_geometry(460, 1024, geometry::fit_rect(460, 1024, 460, 1024));
+        mapper.handle(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 230,
+            y: 512,
+            buttons: 1,
+        });
+        assert!(mapper.mouse_captured());
+        assert_eq!(mapper.cursor_overlay_pos(), None);
     }
 }

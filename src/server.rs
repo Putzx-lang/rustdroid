@@ -71,7 +71,7 @@ pub fn build_shell_command(args: &Args, scid: u32) -> Vec<String> {
     if args.no_vd_system_decorations {
         command.push("vd_system_decorations=false".to_owned());
     }
-    command.push(format!("max_size={}", args.max_size));
+    command.push(format!("max_size={}", args.effective_max_size()));
     command.push(format!("video_bit_rate={}", args.video_bit_rate));
     command.push(format!("max_fps={}", format_max_fps(args.max_fps)));
 
@@ -172,6 +172,16 @@ mod tests {
         // Bare --new-display forwards the empty value (server defaults).
         let command = build_shell_command(&args(&["--new-display"]), 1);
         assert!(command.contains(&"new_display=".to_owned()));
+
+        // Virtual display sessions are not capped by the 1024
+        // mirroring default unless --max-size was explicit.
+        let command = build_shell_command(&args(&["--new-display=1920x1080/180"]), 1);
+        assert!(command.contains(&"max_size=1920".to_owned()));
+        let command = build_shell_command(
+            &args(&["--new-display=1920x1080/180", "--max-size", "1600"]),
+            1,
+        );
+        assert!(command.contains(&"max_size=1600".to_owned()));
     }
 
     #[test]

@@ -19,15 +19,17 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob,
+    D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG,
-    D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDeviceAndSwapChain,
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC,
+    D3D11_VIEWPORT, D3D11CreateDeviceAndSwapChain, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
@@ -40,6 +42,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, PCSTR};
 
+use crate::cursor::CURSOR_TRIANGLES;
 use crate::ffi::DecodedFrame;
 use crate::geometry::Rect;
 
@@ -89,6 +92,26 @@ float4 ps_nv12(VSOut i) : SV_Target {
     float2 uv = texU.Sample(sam, i.uv).rg;
     return convert(texY.Sample(sam, i.uv).r, uv.r, uv.g);
 }
+
+// Synthetic cursor overlay (UHID mouse on devices where the Android
+// pointer stays invisible): 12 NDC vertices + a solid color, drawn
+// after the picture in the same Present, so it costs one tiny draw
+// and no extra frame of latency.
+cbuffer Cursor : register(b0) {
+    float4 cursor_pos[12];
+    float4 cursor_color;
+};
+
+VSOut vs_cursor(uint id : SV_VertexID) {
+    VSOut o;
+    o.pos = cursor_pos[id];
+    o.uv = float2(0.0, 0.0);
+    return o;
+}
+
+float4 ps_cursor(VSOut i) : SV_Target {
+    return cursor_color;
+}
 "#;
 
 struct Planes {
@@ -107,6 +130,9 @@ pub struct GpuRenderer {
     ps_yuv420: ID3D11PixelShader,
     ps_yuvj420: ID3D11PixelShader,
     ps_nv12: ID3D11PixelShader,
+    vs_cursor: ID3D11VertexShader,
+    ps_cursor: ID3D11PixelShader,
+    cursor_buffer: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     planes: Option<Planes>,
     client_width: u32,
@@ -163,6 +189,9 @@ impl GpuRenderer {
         let ps_yuv420 = compile_pixel_shader(&device, "ps_yuv420", false)?;
         let ps_yuvj420 = compile_pixel_shader(&device, "ps_yuv420", true)?;
         let ps_nv12 = compile_pixel_shader(&device, "ps_nv12", false)?;
+        let vs_cursor = compile_vertex_shader_entry(&device, "vs_cursor")?;
+        let ps_cursor = compile_pixel_shader(&device, "ps_cursor", false)?;
+        let cursor_buffer = create_cursor_buffer(&device)?;
 
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
@@ -184,6 +213,9 @@ impl GpuRenderer {
             ps_yuv420,
             ps_yuvj420,
             ps_nv12,
+            vs_cursor,
+            ps_cursor,
+            cursor_buffer,
             sampler,
             planes: None,
             client_width: width,
@@ -339,7 +371,12 @@ impl GpuRenderer {
 
     /// Upload and present one frame inside `rect` (the letterboxed picture
     /// area); the rest of the window is cleared black.
-    pub fn present(&mut self, frame: &DecodedFrame, rect: Rect) -> Result<()> {
+    pub fn present(
+        &mut self,
+        frame: &DecodedFrame,
+        rect: Rect,
+        cursor: Option<(i32, i32)>,
+    ) -> Result<()> {
         self.upload(frame)?;
         let render_target = self.current_render_target()?;
         let planes = self.planes.as_ref().expect("planes ensured");
@@ -383,6 +420,10 @@ impl GpuRenderer {
             // Unbind before the next Map of the same textures.
             let empty: Vec<Option<ID3D11ShaderResourceView>> = vec![None, None, None];
             self.context.PSSetShaderResources(0, Some(&empty));
+
+            if let Some((cx, cy)) = cursor {
+                self.draw_cursor(cx, cy);
+            }
         }
 
         unsafe { self.context.OMSetRenderTargets(None, None) };
@@ -399,6 +440,88 @@ impl GpuRenderer {
         }
         Ok(())
     }
+}
+
+impl GpuRenderer {
+    /// Draw the synthetic arrow with its tip at window (`cx`, `cy`):
+    /// black outline pass scaled about the tip, then white fill.
+    /// Caller has the render target bound; viewport becomes the full
+    /// client area (the picture pass already finished).
+    unsafe fn draw_cursor(&self, cx: i32, cy: i32) {
+        let width = self.client_width.max(1) as f32;
+        let height = self.client_height.max(1) as f32;
+        // Slightly larger on tall windows so it stays visible when
+        // the picture is scaled up.
+        let scale = (height / 800.0).clamp(0.9, 1.6);
+        unsafe {
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width,
+                Height: height,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.RSSetViewports(Some(&[viewport]));
+            self.context.VSSetShader(&self.vs_cursor, None);
+            self.context.PSSetShader(&self.ps_cursor, None);
+            self.context
+                .VSSetConstantBuffers(0, Some(&[Some(self.cursor_buffer.clone())]));
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.cursor_buffer.clone())]));
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            for (pass_scale, color) in [
+                (scale * 1.3, [0.0f32, 0.0, 0.0, 1.0]),
+                (scale, [1.0f32, 1.0, 1.0, 1.0]),
+            ] {
+                let mut data = [0f32; 12 * 4 + 4];
+                for (i, (px, py)) in CURSOR_TRIANGLES.iter().enumerate() {
+                    let x = cx as f32 + px * pass_scale;
+                    let y = cy as f32 + py * pass_scale;
+                    data[i * 4] = 2.0 * x / width - 1.0;
+                    data[i * 4 + 1] = 1.0 - 2.0 * y / height;
+                    data[i * 4 + 3] = 1.0;
+                }
+                data[12 * 4..].copy_from_slice(&color);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if self
+                    .context
+                    .Map(
+                        &self.cursor_buffer,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&mut mapped),
+                    )
+                    .is_ok()
+                {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        mapped.pData as *mut f32,
+                        data.len(),
+                    );
+                    self.context.Unmap(&self.cursor_buffer, 0);
+                    self.context.Draw(12, 0);
+                }
+            }
+        }
+    }
+}
+
+fn create_cursor_buffer(device: &ID3D11Device) -> Result<ID3D11Buffer> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: (12 * 16 + 16) as u32,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut buffer = None;
+    unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }
+        .context("CreateBuffer (cursor) failed")?;
+    buffer.context("no cursor constant buffer")
 }
 
 fn create_device(
@@ -519,7 +642,11 @@ fn blob_text(blob: &ID3DBlob) -> String {
 }
 
 fn compile_vertex_shader(device: &ID3D11Device) -> Result<ID3D11VertexShader> {
-    let blob = compile_shader("vs_main", "vs_4_0", false)?;
+    compile_vertex_shader_entry(device, "vs_main")
+}
+
+fn compile_vertex_shader_entry(device: &ID3D11Device, entry: &str) -> Result<ID3D11VertexShader> {
+    let blob = compile_shader(entry, "vs_4_0", false)?;
     let bytecode = unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
     };

@@ -13,6 +13,16 @@ pub const DEFAULT_MAX_SIZE: u16 = 1024;
 pub const DEFAULT_VIDEO_BIT_RATE: u32 = 4_000_000;
 pub const DEFAULT_MAX_FPS: f32 = 60.0;
 
+fn parse_cursor_sensitivity(value: &str) -> Result<f32, String> {
+    let sensitivity: f32 = value
+        .parse()
+        .map_err(|_| format!("invalid cursor sensitivity: {value}"))?;
+    if !sensitivity.is_finite() || sensitivity <= 0.0 || sensitivity > 10.0 {
+        return Err(format!("cursor sensitivity must be in (0, 10]: {value}"));
+    }
+    Ok(sensitivity)
+}
+
 fn parse_max_fps(value: &str) -> Result<f32, String> {
     let fps: f32 = value
         .parse()
@@ -143,8 +153,11 @@ pub struct Args {
     /// pixels to decode, scale, convert and blit on the PC, which is the
     /// single biggest latency lever on a weak laptop. `0` means unlimited
     /// (the scrcpy-server default, i.e. full device resolution).
-    #[arg(long, default_value_t = DEFAULT_MAX_SIZE)]
-    pub max_size: u16,
+    /// With --new-display and no explicit --max-size, the virtual
+    /// display size is used instead of the 1024 default, so the
+    /// session is not silently capped below the requested display.
+    #[arg(long)]
+    pub max_size: Option<u16>,
 
     /// Video bit rate in bits per second.
     ///
@@ -271,6 +284,23 @@ pub struct Args {
     /// --no-vd-system-decorations). Combine with --start-app.
     #[arg(long)]
     pub no_vd_system_decorations: bool,
+
+    /// Do not draw the client-side synthetic cursor in UHID mouse
+    /// mode. The overlay exists because on some Xiaomi/POCO devices
+    /// the Android pointer never becomes visible in UHID mode even
+    /// though motion works; disable it if your device shows the
+    /// real pointer.
+    #[arg(long)]
+    pub no_cursor_overlay: bool,
+
+    /// Calibration for the synthetic cursor overlay: how far the
+    /// drawn cursor moves per mouse count, relative to the session
+    /// size. Android pointer speed/acceleration is not observable
+    /// from the client, so the estimate drifts; lower this if the
+    /// overlay runs ahead of the real pointer, raise it if it lags.
+    /// Ctrl+Shift+R recenters the overlay while captured.
+    #[arg(long, default_value_t = 1.0, value_parser = parse_cursor_sensitivity)]
+    pub cursor_sensitivity: f32,
 }
 
 impl Args {
@@ -279,6 +309,23 @@ impl Args {
             KeyboardMode::Uhid
         } else {
             self.keyboard
+        }
+    }
+
+    /// Effective max_size sent to the server. An explicit --max-size
+    /// always wins. Without one, --new-display uses its own longest
+    /// side (or unlimited for a bare --new-display, whose size the
+    /// server picks) instead of the 1024 mirroring default.
+    pub fn effective_max_size(&self) -> u16 {
+        if let Some(max_size) = self.max_size {
+            return max_size;
+        }
+        match self.new_display {
+            Some(display) => match (display.width, display.height) {
+                (Some(width), Some(height)) => width.max(height),
+                _ => 0,
+            },
+            None => DEFAULT_MAX_SIZE,
         }
     }
 
@@ -340,7 +387,8 @@ mod tests {
         ]);
 
         assert_eq!(args.serial.as_deref(), Some("emulator-5554"));
-        assert_eq!(args.max_size, 1024);
+        assert_eq!(args.max_size, Some(1024));
+        assert_eq!(args.effective_max_size(), 1024);
         assert_eq!(args.video_bit_rate, 8_000_000);
         assert!(!args.no_audio);
     }
@@ -358,7 +406,8 @@ mod tests {
     fn defaults_are_low_latency() {
         let args = Args::parse_from(["rustdroid"]);
 
-        assert_eq!(args.max_size, DEFAULT_MAX_SIZE);
+        assert_eq!(args.max_size, None);
+        assert_eq!(args.effective_max_size(), DEFAULT_MAX_SIZE);
         assert_eq!(args.video_bit_rate, DEFAULT_VIDEO_BIT_RATE);
         assert_eq!(args.max_fps, DEFAULT_MAX_FPS);
     }
@@ -366,7 +415,8 @@ mod tests {
     #[test]
     fn zero_means_unlimited_and_fractional_fps_parses() {
         let args = Args::parse_from(["rustdroid", "--max-size", "0", "--max-fps", "29.97"]);
-        assert_eq!(args.max_size, 0);
+        assert_eq!(args.max_size, Some(0));
+        assert_eq!(args.effective_max_size(), 0);
         assert!((args.max_fps - 29.97).abs() < f32::EPSILON);
 
         assert!(Args::try_parse_from(["rustdroid", "--max-fps", "-30"]).is_err());
@@ -465,6 +515,54 @@ mod tests {
         ] {
             assert!(
                 Args::try_parse_from(["rustdroid", &format!("--new-display={bad}")]).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+    #[test]
+    fn new_display_not_capped_by_default_max_size() {
+        // No explicit --max-size: session follows the virtual display.
+        let args = Args::parse_from(["rustdroid", "--new-display=1920x1080/180"]);
+        assert_eq!(args.effective_max_size(), 1920);
+        // Bare --new-display: server picks the size, do not cap it.
+        let args = Args::parse_from(["rustdroid", "--new-display"]);
+        assert_eq!(args.effective_max_size(), 0);
+        let args = Args::parse_from(["rustdroid", "--new-display=/240"]);
+        assert_eq!(args.effective_max_size(), 0);
+        // Explicit --max-size always wins, even below the display.
+        let args = Args::parse_from([
+            "rustdroid",
+            "--new-display=1920x1080/180",
+            "--max-size",
+            "1024",
+        ]);
+        assert_eq!(args.effective_max_size(), 1024);
+        let args = Args::parse_from([
+            "rustdroid",
+            "--new-display=1920x1080/180",
+            "--max-size",
+            "1600",
+        ]);
+        assert_eq!(args.effective_max_size(), 1600);
+    }
+
+    #[test]
+    fn cursor_overlay_flags() {
+        let args = Args::parse_from(["rustdroid", "-M"]);
+        assert!(!args.no_cursor_overlay);
+        assert_eq!(args.cursor_sensitivity, 1.0);
+        let args = Args::parse_from([
+            "rustdroid",
+            "-M",
+            "--no-cursor-overlay",
+            "--cursor-sensitivity=0.7",
+        ]);
+        assert!(args.no_cursor_overlay);
+        assert!((args.cursor_sensitivity - 0.7).abs() < f32::EPSILON);
+        for bad in ["0", "-1", "11", "abc"] {
+            assert!(
+                Args::try_parse_from(["rustdroid", &format!("--cursor-sensitivity={bad}")])
+                    .is_err(),
                 "should reject {bad}"
             );
         }

@@ -19,7 +19,8 @@
 | Rendering: Direct3D 11 YUV shader, GDI fallback, letterbox | implemented, pending device verification |
 | Control: touch, scroll, keyboard, clipboard | implemented, verified on a real device |
 | Control: UHID physical keyboard/mouse (`-K`/`-M`), `--stay-awake` | implemented, pending device verification |
-| Virtual display (`--new-display`) | experimental pass-through, black screen on some devices |
+| Virtual display (`--new-display`) | experimental; app may stay windowed portrait on some OEMs |
+| Synthetic cursor overlay (`-M`) | implemented, pending device verification |
 | Audio: Opus decode + WASAPI playback | implemented, pending device verification |
 | Camera, recording, OTG, gamepad, file drag-drop | not implemented |
 
@@ -87,6 +88,8 @@ report, together with that stats line.
 | `--start-app <package>` | start an app on connect, e.g. `--start-app=com.android.settings` |
 | `--keep-active` | simulate user activity so virtual displays do not sleep |
 | `--no-vd-system-decorations` | no system decorations on the virtual display |
+| `--no-cursor-overlay` | do not draw the synthetic cursor in `-M` mode |
+| `--cursor-sensitivity <float>` | synthetic cursor calibration (default 1.0) |
 
 Close the window to stop the session; the server process and `adb forward`
 rule are cleaned up on exit, including when the device disconnects.
@@ -133,21 +136,55 @@ your device, exit cleanly (close the window), and if it does not
 recover, reboot the phone and use the default SDK inject mode (no
 `-M`) as the fallback.
 
+Workaround: while the mouse is captured, rustdroid draws its own
+arrow cursor over the picture, estimated from the same relative
+motion sent to Android (both renderers, including when the picture
+is static). There is no absolute-pointer/digitizer mouse mode in
+upstream scrcpy (only `sdk`/`uhid`/`aoa`/`disabled`), and a custom
+digitizer descriptor would be classified as a touchscreen, not a
+pointer, so the overlay is the reliable client-side answer. It is
+an estimate: Android pointer speed/acceleration is not observable
+from the client, so it drifts, especially on fast flicks. Calibrate
+with `--cursor-sensitivity` (lower if the arrow runs ahead of the
+real pointer, higher if it lags; with a downscaled session such as
+`--max-size 1600` on a 1080x2400 phone, values around 0.6-0.8 are a
+reasonable starting point), recenter with **Ctrl+Shift+R** while
+captured, or push the mouse hard into a corner to re-sync that axis
+(both pointers clamp at the edge). `--no-cursor-overlay` disables
+it if your device shows the real pointer.
+
 ### Virtual display (`--new-display`, experimental)
 
 `--new-display=1920x1080/180` forwards `new_display=1920x1080/180` to
 the server (same option upstream scrcpy uses). It is **not** the
-default: on the POCO this was developed against, upstream scrcpy
-showed only a black screen for a virtual display, so expect the same
-until proven otherwise on your device. Note `--max-size` still caps
-the streamed session size. Upstream docs note some devices have no
-launcher on virtual displays, so the display is simply empty: try
-starting an app explicitly first, which separates "no content" from
-"encoder/display broken":
+default. On the POCO this was developed against, the display and
+encoder do work (Settings appears), but the app renders as a small
+portrait phone-shaped window in the middle of a black landscape
+display, same as upstream scrcpy. That is the OEM window policy:
+apps that are not resizeable, or that Xiaomi forces into freeform
+windows, do not fill the virtual display, and there is no
+scrcpy-server option to force fullscreen (the available knobs are
+size/density, `vd_system_decorations`, `keep_active`, `stay_awake`,
+and starting an app). Fullscreen on such a device is therefore not
+guaranteed; a resizeable landscape app (video player, game, browser)
+has a much better chance than Settings.
+
+Without an explicit `--max-size`, the session now follows the
+virtual display size (1920x1080 streams at 1920x1080) instead of
+being silently capped by the 1024 mirroring default; an explicit
+`--max-size` still wins. Upstream docs also note some devices have
+no launcher on virtual displays, so the display is simply empty
+until an app is started. Best next test, combining all of it:
 
 ```powershell
-cargo run --release -- --adb D:\adb\adb.exe --new-display=1920x1080/180 --start-app=com.android.settings -K -M --stay-awake
+cargo run --release -- --adb D:\adb\adb.exe --new-display=1920x1080/180 --no-vd-system-decorations --keep-active --start-app=com.android.settings -K -M --stay-awake
 ```
+
+If Settings is still a small portrait window with decorations off,
+that confirms the OEM freeform policy rather than decorations or
+the encoder; try a resizeable landscape app, and try other
+densities (`/240`, `/320`) since density changes how large the app
+thinks the display is.
 
 The picture is letterboxed (aspect ratio preserved) when the window is
 resized or the phone rotates; clicks on the black bars are ignored, and a
@@ -164,13 +201,15 @@ drag that leaves the picture still ends cleanly.
   into `third_party\ffmpeg\bin\`, or set `RUSTDROID_FFMPEG_DIR`.
 - **Cargo not found in the Git/MSYS2 terminal** — use PowerShell, where the
   MSVC Rust toolchain is on `PATH`.
-- **Android pointer invisible in `-M` mode** — see the Xiaomi note
-  under UHID above. Release capture with Ctrl+Alt, close the window
-  cleanly, reboot the phone if the pointer does not come back, and
-  fall back to the default inject mouse (drop `-M`).
-- **Black screen with `--new-display`** — known on some
-  Xiaomi/POCO devices even with upstream scrcpy; drop the flag to
-  mirror the physical display.
+- **Android pointer invisible in `-M` mode** — the synthetic cursor
+  overlay is drawn by default; calibrate it with
+  `--cursor-sensitivity`, recenter with Ctrl+Shift+R. If the real
+  pointer is gone after exiting, close the window cleanly, reboot
+  the phone if it does not come back, and fall back to the default
+  inject mouse (drop `-M`).
+- **Black screen / small windowed app with `--new-display`** — see
+  the virtual display section above; drop the flag to mirror the
+  physical display.
 - **Still laggy** — try `--max-fps 30 --no-audio`, then
   `--renderer gdi` to compare, and `--no-vsync`. Send the 5-second stats
   lines and the exit statistics when reporting it.
