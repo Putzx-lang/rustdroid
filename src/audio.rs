@@ -1,12 +1,17 @@
 //! Audio playback: Opus decode (FFmpeg DLLs) -> bounded ring -> WASAPI.
 //!
-//! Latency discipline mirrors the video path: the ring holds at most
-//! ~250 ms and drops the oldest samples when the producer outruns the
-//! speakers, so audio can never drift seconds behind the picture. WASAPI
-//! shared mode with autoconvert handles sample-rate/format conversion to
-//! whatever the output device wants. Any failure here (no device, decoder
-//! error) degrades to draining the socket: audio must never take the video
-//! down with it.
+//! Latency budget (steady state, default settings): one Opus packet is
+//! 20 ms of audio that only exists once the packet arrives; decode is
+//! well under 1 ms; the ring is trimmed to at most 40 ms queued and is
+//! near-empty in steady state because playback drains it every 2 ms; the
+//! WASAPI device buffer is kept at a target padding of
+//! `--audio-buffer-ms` (default 30 ms) instead of being filled to its
+//! full allocation; the shared-mode engine then adds about one device
+//! period (typically 10 ms). The old loop filled the entire 60 ms device
+//! buffer (mostly silence at startup) and kept it full, which put a
+//! constant ~60 ms queue in front of every sample on top of the ring.
+//! Any failure here (no device, decoder error) degrades to draining the
+//! socket: audio must never take the video down with it.
 
 #![allow(unsafe_code)]
 
@@ -23,18 +28,24 @@ use windows::Win32::Media::Audio::{
     WAVEFORMATEX, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::core::GUID;
 
-use crate::audio_buffer::AudioRing;
+use crate::audio_buffer::{AudioRing, frames_to_write};
 use crate::ffi::Decoder;
 use crate::protocol::{self, Header};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
-/// Ring capacity: 250 ms of stereo audio. Beyond this, oldest is dropped.
-const RING_SAMPLES: usize = (SAMPLE_RATE as usize / 4) * CHANNELS as usize;
+/// Ring capacity: 80 ms of stereo audio. Capacity is only burst
+/// absorption; queued latency is capped much lower by trimming after
+/// every push (see RING_TARGET_SAMPLES).
+const RING_SAMPLES: usize = (SAMPLE_RATE as usize * 80 / 1000) * CHANNELS as usize;
+/// Queued-latency cap in the ring: after a hiccup, samples older than
+/// 40 ms are dropped instead of being played late.
+const RING_TARGET_SAMPLES: usize = (SAMPLE_RATE as usize * 40 / 1000) * CHANNELS as usize;
 const MAX_PACKET_SIZE: u32 = 64 * 1024 * 1024;
 
 #[derive(Default)]
@@ -160,6 +171,7 @@ pub fn run_audio(
                     }
                     if let Ok(mut ring) = ring.lock() {
                         ring.push(&samples);
+                        ring.trim_to(RING_TARGET_SAMPLES);
                     }
                 }
             }
@@ -210,6 +222,13 @@ fn playback_loop_inner(
     const CLSID_MM_DEVICE_ENUMERATOR: GUID =
         GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+
+    // Target queue in the device buffer. Clamped so a typo cannot ask
+    // for a multi-second queue or a sub-period target that underruns
+    // constantly.
+    let target_ms = buffer_ms.clamp(10, 200);
+    let target_frames = SAMPLE_RATE * target_ms / 1000;
 
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -222,6 +241,40 @@ fn playback_loop_inner(
             .Activate(CLSCTX_ALL, None)
             .context("could not activate IAudioClient")?;
 
+        // Device period: the shared-mode engine wakes roughly this often
+        // and it is a floor on playback latency. Logged so a test report
+        // shows the real numbers instead of guesses.
+        let mut default_period: i64 = 0;
+        let mut min_period: i64 = 0;
+        let period_ms =
+            match client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) {
+                Ok(()) => (
+                    default_period as f64 / 10_000.0,
+                    min_period as f64 / 10_000.0,
+                ),
+                Err(_) => (0.0, 0.0),
+            };
+
+        // If the device mix format already is 48 kHz stereo float (the
+        // common case), skip autoconvert/resampling entirely: one less
+        // conversion stage between decode and speakers.
+        let mut stream_flags =
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if let Ok(mix) = client.GetMixFormat() {
+            if !mix.is_null() {
+                let mix_format = &*mix;
+                if mix_format.nSamplesPerSec == SAMPLE_RATE
+                    && mix_format.nChannels == CHANNELS as u16
+                    && mix_format.wBitsPerSample == 32
+                    && (mix_format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+                        || mix_format.wFormatTag == WAVE_FORMAT_EXTENSIBLE)
+                {
+                    stream_flags = 0;
+                }
+                CoTaskMemFree(Some(mix as *const std::ffi::c_void));
+            }
+        }
+
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
             nChannels: CHANNELS as u16,
@@ -231,13 +284,14 @@ fn playback_loop_inner(
             wBitsPerSample: 32,
             cbSize: 0,
         };
-        // Buffer duration in 100-ns units. Autoconvert lets WASAPI resample
-        // our 48 kHz float stream to the device mix format.
-        let buffer_duration = i64::from(buffer_ms.max(20)) * 10_000;
+        // Allocate twice the target so there is always room to top up;
+        // allocation size is not latency as long as we only *fill* to
+        // the target padding (frames_to_write).
+        let buffer_duration = i64::from(target_ms.max(20) * 2) * 10_000;
         client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                stream_flags,
                 buffer_duration,
                 0,
                 &format,
@@ -249,12 +303,25 @@ fn playback_loop_inner(
             .GetService()
             .context("could not get IAudioRenderClient")?;
 
-        // Start from silence and an empty ring so nothing stale plays.
+        // Start from an empty ring so nothing stale plays. Deliberately
+        // do not pre-fill the device buffer with silence: that silence
+        // would sit in front of the first real samples as pure delay.
         if let Ok(mut ring) = ring.lock() {
             ring.clear();
         }
         client.Start().context("IAudioClient::Start failed")?;
-        println!("audio: WASAPI playback started ({buffer_frames} frame device buffer)");
+        println!(
+            "audio: WASAPI playback started ({} frame device buffer, target queue {} ms, device period {:.1}/{:.1} ms default/min{})",
+            buffer_frames,
+            target_ms,
+            period_ms.0,
+            period_ms.1,
+            if stream_flags == 0 {
+                ", native mix format"
+            } else {
+                ", autoconvert"
+            }
+        );
 
         let mut scratch: Vec<f32> = Vec::new();
         let result = (|| -> Result<()> {
@@ -262,22 +329,30 @@ fn playback_loop_inner(
                 let padding = client
                     .GetCurrentPadding()
                     .context("GetCurrentPadding failed")?;
-                let available = buffer_frames.saturating_sub(padding);
-                if available == 0 {
+                let ring_frames = ring
+                    .lock()
+                    .map(|ring| ring.len() / CHANNELS as usize)
+                    .unwrap_or(0);
+                let write = frames_to_write(padding, target_frames, ring_frames, buffer_frames);
+                if write == 0 {
+                    // Poll again shortly. 2 ms granularity keeps the
+                    // queue close to target without burning CPU; an
+                    // event callback would only wake once per device
+                    // period (~10 ms), which is coarser.
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
                 }
                 let data = render
-                    .GetBuffer(available)
+                    .GetBuffer(write)
                     .context("IAudioRenderClient::GetBuffer failed")?;
                 if data.is_null() {
                     // Never copy into a null device buffer. Release the
                     // frames we asked for and stop playback cleanly;
                     // video/control keep running without audio.
-                    let _ = render.ReleaseBuffer(available, 0);
+                    let _ = render.ReleaseBuffer(write, 0);
                     bail!("IAudioRenderClient::GetBuffer returned null");
                 }
-                let samples_needed = available as usize * CHANNELS as usize;
+                let samples_needed = write as usize * CHANNELS as usize;
                 scratch.resize(samples_needed, 0.0);
                 if let Ok(mut ring) = ring.lock() {
                     ring.pop_into(&mut scratch);
@@ -286,14 +361,8 @@ fn playback_loop_inner(
                 }
                 std::ptr::copy_nonoverlapping(scratch.as_ptr(), data as *mut f32, samples_needed);
                 render
-                    .ReleaseBuffer(available, 0)
+                    .ReleaseBuffer(write, 0)
                     .context("ReleaseBuffer failed")?;
-                // Sleep roughly half the time the buffer we just filled
-                // will take to play, capped for responsiveness.
-                let filled_ms = available * 1000 / SAMPLE_RATE;
-                std::thread::sleep(Duration::from_millis(u64::from(
-                    (filled_ms / 2).clamp(1, 10),
-                )));
             }
             Ok(())
         })();

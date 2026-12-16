@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -290,6 +290,10 @@ enum PresentFrame {
 struct SharedStats {
     decode: std::sync::Mutex<StageStats>,
     convert: std::sync::Mutex<StageStats>,
+    /// Frames the decoder produced. Compared with presented fps this
+    /// distinguishes a 30 fps source from a pipeline that cannot keep
+    /// up with a 60 fps one.
+    decoded_frames: AtomicU64,
 }
 
 impl SharedStats {
@@ -297,6 +301,12 @@ impl SharedStats {
         if let Ok(mut stats) = self.decode.lock() {
             stats.record(duration);
         }
+    }
+    fn record_decoded(&self) {
+        self.decoded_frames.fetch_add(1, Ordering::Relaxed);
+    }
+    fn decoded_frames(&self) -> u64 {
+        self.decoded_frames.load(Ordering::Relaxed)
     }
     fn record_convert(&self, duration: Duration) {
         if let Ok(mut stats) = self.convert.lock() {
@@ -464,6 +474,9 @@ fn read_video(
     let mut clipboard_sequence = 0u64;
     let mut last_sent_clipboard = String::new();
     let mut last_stats_print = Instant::now();
+    let mut last_decoded = 0u64;
+    let mut last_dropped_convert = 0u64;
+    let mut last_dropped_present = 0u64;
     let mut frame_size = (0u32, 0u32);
     if let Some(window) = window.as_deref_mut() {
         loop {
@@ -526,7 +539,7 @@ fn read_video(
                 }
             }
 
-            match present_slot.take_timeout(Duration::from_millis(4)) {
+            match present_slot.take_timeout(Duration::from_millis(2)) {
                 Some(frame) => {
                     let present_start = Instant::now();
                     match frame {
@@ -594,15 +607,25 @@ fn read_video(
             }
 
             if last_stats_print.elapsed() >= Duration::from_secs(5) && presented > 0 {
-                last_stats_print = Instant::now();
+                let now = Instant::now();
+                let interval_secs = now.duration_since(last_stats_print).as_secs_f64();
+                last_stats_print = now;
+                let decoded_now = shared_stats.decoded_frames();
+                let decoded_fps = (decoded_now - last_decoded) as f64 / interval_secs;
+                last_decoded = decoded_now;
+                let dropped_convert = decoded_slot.dropped();
+                let dropped_present = present_slot.dropped();
                 println!(
-                    "stats: {}, dropped {} before convert / {} before present, {}, {}",
-                    fps.describe(),
-                    decoded_slot.dropped(),
-                    present_slot.dropped(),
+                    "stats: {}, {:.1} fps decoded, dropped {} before convert / {} before present (last interval), {}, {}",
+                    fps.describe_interval(now),
+                    decoded_fps,
+                    dropped_convert - last_dropped_convert,
+                    dropped_present - last_dropped_present,
                     shared_stats.describe(),
                     present_stats.describe("present").unwrap_or_default()
                 );
+                last_dropped_convert = dropped_convert;
+                last_dropped_present = dropped_present;
             }
         }
     }
@@ -831,6 +854,7 @@ fn decode_loop(
                     Ok(frames) => {
                         for frame in frames {
                             stats.decoded_frames += 1;
+                            shared_stats.record_decoded();
 
                             if let Some(path) = dump_frame.as_deref() {
                                 if stats.decoded_frames == 5 {

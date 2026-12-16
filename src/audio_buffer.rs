@@ -6,6 +6,26 @@
 //! playback device, the *oldest* samples are dropped instead of letting
 //! latency grow. Underruns produce silence, never a stall.
 
+/// How many frames the playback thread should write to the device now.
+///
+/// The device buffer is a queue: every frame in it is latency. Writing
+/// only up to a small target padding (and only real samples, never
+/// silence padding) keeps that queue short. The old loop filled the
+/// whole device buffer every iteration, so audio always waited the full
+/// buffer duration (60 ms) behind the picture.
+pub fn frames_to_write(
+    padding_frames: u32,
+    target_frames: u32,
+    ring_frames: usize,
+    buffer_frames: u32,
+) -> u32 {
+    let room = buffer_frames.saturating_sub(padding_frames);
+    let wanted = target_frames.saturating_sub(padding_frames);
+    wanted
+        .min(room)
+        .min(ring_frames.min(u32::MAX as usize) as u32)
+}
+
 pub struct AudioRing {
     samples: Vec<f32>,
     read: usize,
@@ -26,7 +46,6 @@ impl AudioRing {
         }
     }
 
-    #[allow(dead_code)] // used by tests
     pub fn len(&self) -> usize {
         self.len
     }
@@ -87,6 +106,18 @@ impl AudioRing {
         }
     }
 
+    /// Drop oldest samples until at most `max_samples` remain. Used by
+    /// the producer to cap queued latency after a hiccup: samples that
+    /// waited in the ring are stale, playing them late only adds delay.
+    pub fn trim_to(&mut self, max_samples: usize) {
+        if self.len > max_samples {
+            let overflow = self.len - max_samples;
+            self.read = (self.read + overflow) % self.samples.len();
+            self.len -= overflow;
+            self.dropped_samples += overflow as u64;
+        }
+    }
+
     /// Drop everything buffered (used when playback (re)starts so stale
     /// audio from before a hiccup is never played late).
     pub fn clear(&mut self) {
@@ -142,6 +173,33 @@ mod tests {
         ring.pop_into(&mut out);
         assert_eq!(out, [0.5, -0.5, 0.0, 0.0]);
         assert_eq!(ring.underrun_samples(), 2);
+    }
+
+    #[test]
+    fn frames_to_write_caps_at_target_and_real_samples() {
+        // Empty device buffer, plenty in ring: write only the target.
+        assert_eq!(frames_to_write(0, 1440, 100_000, 2880), 1440);
+        // Padding already at target: write nothing.
+        assert_eq!(frames_to_write(1440, 1440, 100_000, 2880), 0);
+        // Never write silence: limited by real ring samples.
+        assert_eq!(frames_to_write(0, 1440, 960, 2880), 960);
+        assert_eq!(frames_to_write(0, 1440, 0, 2880), 0);
+        // Never exceed device room.
+        assert_eq!(frames_to_write(2800, 4000, 100_000, 2880), 80);
+    }
+
+    #[test]
+    fn trim_to_drops_oldest_and_counts() {
+        let mut ring = AudioRing::new(8);
+        ring.push(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        ring.trim_to(4);
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.dropped_samples(), 2);
+        let mut out = [0.0; 4];
+        ring.pop_into(&mut out);
+        assert_eq!(out, [3.0, 4.0, 5.0, 6.0]);
+        ring.trim_to(4);
+        assert_eq!(ring.dropped_samples(), 2);
     }
 
     #[test]

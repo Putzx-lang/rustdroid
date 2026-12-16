@@ -34,7 +34,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_UNKNOWN, DXGI_MODE_DESC, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_DESC,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGISwapChain,
 };
 use windows::core::{Interface, PCSTR};
@@ -111,6 +112,7 @@ pub struct GpuRenderer {
     client_width: u32,
     client_height: u32,
     vsync: bool,
+    tearing: bool,
 }
 
 impl GpuRenderer {
@@ -118,16 +120,34 @@ impl GpuRenderer {
     pub fn new(hwnd: *mut c_void, width: u32, height: u32, vsync: bool) -> Result<Self> {
         let width = width.max(1);
         let height = height.max(1);
-        // Flip-model first (lowest latency); old drivers/OS fall back to the
-        // classic discard model.
+        // Flip-model first (lowest latency); old drivers/OS fall back to
+        // the classic discard model. Without vsync, also ask for the
+        // tearing flag: Present(0) on a flip chain is otherwise still
+        // paced by the desktop compositor, so --no-vsync would not
+        // actually remove the vsync wait.
+        let tearing_flags = if vsync {
+            0
+        } else {
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+        };
+        let mut tearing = !vsync;
         let (device, context, swap_chain) = create_device(
             hwnd,
             width,
             height,
             DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            tearing_flags,
         )
+        .or_else(|tearing_err| {
+            tearing = false;
+            create_device(hwnd, width, height, DXGI_SWAP_EFFECT_FLIP_DISCARD, 0).map_err(
+                |flip_err| {
+                    anyhow::anyhow!("flip swap chain failed ({tearing_err:#} / {flip_err:#})")
+                },
+            )
+        })
         .or_else(|flip_err| {
-            create_device(hwnd, width, height, DXGI_SWAP_EFFECT_DISCARD).map_err(|discard_err| {
+            create_device(hwnd, width, height, DXGI_SWAP_EFFECT_DISCARD, 0).map_err(|discard_err| {
                 anyhow::anyhow!(
                     "flip swap chain failed ({flip_err:#}); discard also failed ({discard_err:#})"
                 )
@@ -169,6 +189,7 @@ impl GpuRenderer {
             client_width: width,
             client_height: height,
             vsync,
+            tearing,
         };
         Ok(renderer)
     }
@@ -367,7 +388,12 @@ impl GpuRenderer {
         unsafe { self.context.OMSetRenderTargets(None, None) };
         drop(render_target);
         let sync_interval = u32::from(self.vsync);
-        let status = unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
+        let present_flags = if !self.vsync && self.tearing {
+            DXGI_PRESENT_ALLOW_TEARING
+        } else {
+            DXGI_PRESENT(0)
+        };
+        let status = unsafe { self.swap_chain.Present(sync_interval, present_flags) };
         if status.is_err() {
             bail!("Present failed: {status:?} (device lost?)");
         }
@@ -380,6 +406,7 @@ fn create_device(
     width: u32,
     height: u32,
     swap_effect: DXGI_SWAP_EFFECT,
+    flags: u32,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGISwapChain)> {
     let desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {
@@ -401,7 +428,7 @@ fn create_device(
         OutputWindow: HWND(hwnd),
         Windowed: true.into(),
         SwapEffect: swap_effect,
-        Flags: 0,
+        Flags: flags,
     };
     let feature_levels = [
         D3D_FEATURE_LEVEL_11_0,

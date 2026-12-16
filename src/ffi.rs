@@ -412,6 +412,8 @@ pub struct Decoder {
     ctx: *mut c_void,
     frame: *mut c_void,
     functions: Functions,
+    /// Running audio timestamp in samples, stamped on Opus packets.
+    next_audio_pts: i64,
 }
 
 // SAFETY: a Decoder is only ever used from the single decode thread that
@@ -516,6 +518,7 @@ impl Decoder {
                 ctx,
                 frame: std::ptr::null_mut(),
                 functions,
+                next_audio_pts: 0,
             };
 
             if low_delay {
@@ -542,16 +545,18 @@ impl Decoder {
         }
     }
 
-    /// Opus stream parameters, set by option name on the codec context
-    /// (which does carry an AVClass, unlike AVFrame). This mirrors upstream
-    /// scrcpy, which sets stereo layout + 48 kHz before opening and does
-    /// not feed the config packet to the decoder as extradata.
+    /// Opus channel layout, set by option name on the codec context
+    /// (which does carry an AVClass, unlike AVFrame).
+    ///
+    /// There is deliberately no `sample_rate` option here: on this
+    /// FFmpeg build it is not an AVOption of the Opus decoder context
+    /// ("Option not found" on a real device), and Opus always decodes
+    /// at 48 kHz anyway. The rate comes from the OpusHead extradata.
     fn apply_opus_options(&self) {
         let Some(opt_set) = self.functions.opt_set else {
             return;
         };
-        let options: [(&std::ffi::CStr, &std::ffi::CStr); 2] =
-            [(c"sample_rate", c"48000"), (c"ch_layout", c"stereo")];
+        let options: [(&std::ffi::CStr, &std::ffi::CStr); 1] = [(c"ch_layout", c"stereo")];
         for (name, value) in options {
             let status = unsafe { opt_set(self.ctx, name.as_ptr(), value.as_ptr(), 0) };
             if status < 0 {
@@ -667,6 +672,12 @@ impl Decoder {
                 bail!("av_new_packet returned a null data buffer");
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), (*prefix).data, data.len());
+            // Stamp a monotonic timestamp in samples. Without pts/dts
+            // the Opus decoder cannot account for the OpusHead pre-skip
+            // and logs "Could not update timestamps for skipped
+            // samples" for every stream start.
+            (*prefix).pts = self.next_audio_pts;
+            (*prefix).dts = self.next_audio_pts;
             let mut status = (self.functions.send_packet)(self.ctx, packet);
             if status == AVERROR_EAGAIN {
                 let drained = self.receive_audio_frames();
@@ -694,7 +705,9 @@ impl Decoder {
             if status < 0 {
                 break;
             }
-            chunks.push(unsafe { self.copy_audio_frame() }?);
+            let chunk = unsafe { self.copy_audio_frame() }?;
+            self.next_audio_pts += (chunk.0.len() / 2) as i64;
+            chunks.push(chunk);
         }
         Ok(chunks)
     }

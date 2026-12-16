@@ -115,8 +115,14 @@ pub struct Args {
     #[arg(long)]
     pub raw_keys: bool,
 
-    /// WASAPI playback buffer in milliseconds (audio latency floor).
-    #[arg(long, default_value_t = 60)]
+    /// Target audio queued in the WASAPI device buffer, in milliseconds.
+    ///
+    /// This is the main audio-latency knob: samples wait roughly this long
+    /// in the device buffer before reaching the speakers. Default 30 ms
+    /// (about one Opus packet plus one device period of headroom). Lower
+    /// it toward 20 for less delay at some underrun risk on a busy
+    /// machine; raise it if audio crackles.
+    #[arg(long, default_value_t = 30)]
     pub audio_buffer_ms: u32,
 }
 

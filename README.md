@@ -52,9 +52,11 @@ are full resolution, 8 Mbit/s, and panel refresh rate, which is what makes a
 slow PC fall behind and accumulate delay. Pass `--max-size 0 --max-fps 0` for
 the old unlimited behaviour. Always run a `--release` build for mirroring.
 
-While running, a stats line prints every 5 seconds: presented fps, worst
-frame gap, hitches, frames dropped at each stage, and decode/convert/present
-timings (avg/p95/max). Dropped frames under heavy motion are expected on a
+While running, a stats line prints every 5 seconds, covering that interval
+only: presented fps, decoded fps (so a 30 fps source is distinguishable
+from a pipeline that cannot keep up), worst frame gap, hitches (>50 ms),
+frames dropped at each stage, and decode/convert/present timings
+(avg/p95/max). Dropped frames under heavy motion are expected on a
 weak laptop; delay that keeps *growing* over time is the failure mode to
 report, together with that stats line.
 
@@ -68,7 +70,7 @@ report, together with that stats line.
 | `--renderer` | `auto` (Direct3D 11, GDI fallback), `gpu`, or `gdi` |
 | `--no-vsync` | present without vsync (lower latency, possible tearing) |
 | `--raw-keys` | letters/digits as raw Android keycodes instead of Unicode text |
-| `--audio-buffer-ms` | WASAPI playback buffer (default 60 ms) |
+| `--audio-buffer-ms` | target audio queued in the WASAPI device buffer (default 30 ms; lower = less delay, more underrun risk) |
 | `--no-audio` | do not open the audio socket |
 | `--no-control` | do not open the control socket |
 | `--no-window` | decode nothing, print packet statistics only |
@@ -129,9 +131,10 @@ newest frame, so a slow stage drops stale frames instead of queueing them.
 Rendering uploads the YUV planes to Direct3D 11 textures and converts in a
 pixel shader (flip-model swap chain, maximum frame latency 1, vsync-paced);
 if D3D11 is unavailable it falls back to CPU scale + YUV->BGRA + GDI blit.
-Audio is Opus decoded by the same FFmpeg DLLs into a bounded ring buffer
-(oldest samples dropped, never queued) and played through WASAPI shared
-mode. Control input runs on its own writer thread with mouse-move
+Audio is Opus decoded by the same FFmpeg DLLs into a small ring buffer
+(queued latency trimmed to 40 ms, oldest samples dropped, never queued)
+and played through WASAPI shared mode, filling the device buffer only up
+to a 30 ms target queue instead of keeping it full. Control input runs on its own writer thread with mouse-move
 coalescing, so input can never stall video, and touch/key state is released
 on focus loss, rotation, and exit.
 
