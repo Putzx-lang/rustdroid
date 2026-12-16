@@ -40,11 +40,11 @@
 **Interfaces:**
 - Produces: `struct Args { serial: Option<String>, max_size: Option<u16>, video_bit_rate: Option<u32>, no_audio: bool, no_control: bool, port: Option<u16>, duration: Option<u64> }`
 
-- [ ] Tulis test `parses_serial_and_limits` (assert `--serial X --max-size 1024` → field terisi).
-- [ ] Jalankan `cargo test` — gagal karena belum ada.
-- [ ] Implementasikan `Args` dengan `clap::Parser`.
-- [ ] `cargo test` — lulus.
-- [ ] Commit.
+- [x] Tulis test `parses_serial_and_limits` (assert `--serial X --max-size 1024` → field terisi).
+- [x] Jalankan `cargo test` — gagal karena belum ada.
+- [x] Implementasikan `Args` dengan `clap::Parser`.
+- [x] `cargo test` — lulus.
+- [x] Commit.
 
 ### Task 2: ADB discovery & device selection
 
@@ -53,10 +53,10 @@
 **Interfaces:**
 - Produces: `Adb::locate(explicit: Option<&Path>) -> Result<Adb>`, `Adb::devices(&self) -> Result<Vec<Device>>`, `Adb::pick_device(&self, serial: Option<&str>) -> Result<String>`, `struct Device { serial: String, state: String }`
 
-- [ ] Test `parses_adb_devices` dari sample output `adb devices -l`.
-- [ ] Test `rejects_when_multiple_devices_without_serial`.
-- [ ] Implementasi: cari `adb` di `--adb`, PATH, `D:\adb`, `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
-- [ ] `cargo test` — lulus. Commit.
+- [x] Test `parses_adb_devices` dari sample output `adb devices -l`.
+- [x] Test `rejects_when_multiple_devices_without_serial`.
+- [x] Implementasi: cari `adb` di `--adb`, PATH, `D:\adb`, `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
+- [x] `cargo test` — lulus. Commit.
 
 ### Task 3: Server launch + forward tunnel
 
@@ -66,10 +66,10 @@
 - Consumes: `Args`, `Adb`.
 - Produces: `ServerCommand::build(args, scid) -> Vec<String>` (pure), `Server::start(&self) -> Result<Started>` dengan `Started { child: Child, local_port: u16, scid: u32 }`.
 
-- [ ] Test `builds_app_process_command` (assert urutan `CLASSPATH=... app_process / com.genymobile.scrcpy.Server 5.0.1 scid=... tunnel_forward=true ...`).
-- [ ] Test `generates_socket_name` (`scid=0x1234abcd` → `scrcpy_1234abcd`).
-- [ ] Implementasi push jar ke `/data/local/tmp/scrcpy-server.jar`, `adb forward tcp:PORT localabstract:...`, `adb shell CLASSPATH=... app_process ...`.
-- [ ] `cargo test` — lulus. Commit.
+- [x] Test `builds_app_process_command` (assert urutan `CLASSPATH=... app_process / com.genymobile.scrcpy.Server 5.0.1 scid=... tunnel_forward=true ...`).
+- [x] Test `generates_socket_name` (`scid=0x1234abcd` → `scrcpy_1234abcd`).
+- [x] Implementasi push jar ke `/data/local/tmp/scrcpy-server.jar`, `adb forward tcp:PORT localabstract:...`, `adb shell CLASSPATH=... app_process ...`.
+- [x] `cargo test` — lulus. Commit.
 
 ### Task 4: Handshake reader
 
@@ -78,10 +78,10 @@
 **Interfaces:**
 - Produces: `read_dummy(&mut impl Read) -> Result<()>`, `read_device_name(&mut impl Read) -> Result<String>`, `read_codec_id(&mut impl Read) -> Result<Codec>`, `enum Codec { H264, H265, Av1, Vp8, Vp9, Opus, Aac, Flac, Raw, Unknown(u32) }`
 
-- [ ] Test `reads_64_byte_device_name_without_nul`.
-- [ ] Test `maps_codec_ids` (`0x68323634` → `H264`).
-- [ ] Implementasi + `read_exact` dengan pesan error jelas.
-- [ ] `cargo test` — lulus. Commit.
+- [x] Test `reads_64_byte_device_name_without_nul`.
+- [x] Test `maps_codec_ids` (`0x68323634` → `H264`).
+- [x] Implementasi + `read_exact` dengan pesan error jelas.
+- [x] `cargo test` — lulus. Commit.
 
 ### Task 5: Packet framing + session packet
 
@@ -90,21 +90,21 @@
 **Interfaces:**
 - Produces: `parse_header(&[u8; 12]) -> Result<Header>`, `enum Header { Session { width: u32, height: u32, client_resized: bool }, Media { pts: Option<u64>, key_frame: bool, config: bool, size: u32 } }`
 
-- [ ] Test session packet `[0x80,0,0,1, 0,0,4,56, 0,0,7,128]` → `Session { width: 1080, height: 1920, client_resized: true }`.
-- [ ] Test media packet dengan `KEY_FRAME` → `pts` ter-mask, `key_frame = true`.
-- [ ] Test `size = 0` → error.
-- [ ] Implementasi parser big-endian.
-- [ ] `cargo test` — lulus. Commit.
+- [x] Test session packet `[0x80,0,0,1, 0,0,4,56, 0,0,7,128]` → `Session { width: 1080, height: 1920, client_resized: true }`.
+- [x] Test media packet dengan `KEY_FRAME` → `pts` ter-mask, `key_frame = true`.
+- [x] Test `size = 0` → error.
+- [x] Implementasi parser big-endian.
+- [x] `cargo test` — lulus. Commit.
 
 ### Task 6: Wire main + vendor asset
 
 **Files:** Modify `src/main.rs`, `Cargo.toml`, `.gitignore`; Add `vendor/scrcpy-server.jar`, `vendor/LICENSE.scrcpy.txt`
 
-- [ ] `main` menjalankan: locate adb → pick device → start server → connect socket → dummy → device name → codec id → loop header/payload, cetak statistik tiap 1 detik, berhenti setelah `--duration` detik.
-- [ ] Cleanup: hapus `adb forward` dan kill child di semua jalur keluar.
-- [ ] `cargo build` + `cargo test` hijau.
-- [ ] Jalankan ke device nyata (`cargo run -- --duration 5`), catat hasil.
-- [ ] Commit.
+- [x] `main` menjalankan: locate adb → pick device → start server → connect socket → dummy → device name → codec id → loop header/payload, cetak statistik tiap 1 detik, berhenti setelah `--duration` detik.
+- [x] Cleanup: hapus `adb forward` dan kill child di semua jalur keluar.
+- [x] `cargo build` + `cargo test` hijau.
+- [x] Jalankan ke device nyata (`cargo run -- --duration 5`), catat hasil.
+- [x] Commit.
 
 ## Self-Review
 

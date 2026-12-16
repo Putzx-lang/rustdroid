@@ -75,8 +75,8 @@ Catatan: token belum punya scope `workflow`. Perlu `gh auth refresh -s workflow`
 
 ## Status implementasi
 
-- **M1 selesai (2026-12-16):** crate Rust, CLI, discovery adb, push + launch `scrcpy-server` v5.0.1, tunnel `adb forward`, handshake (dummy byte, device name 64B, codec id), framing paket 12B + session packet, drain audio, 18 unit test hijau.
-- **Belum diuji end-to-end** karena belum ada device terpasang.
+- **M1 selesai & teruji (2026-12-16):** crate Rust, CLI, discovery adb, push + launch `scrcpy-server` v5.0.1, tunnel `adb forward`, handshake (dummy byte, device name 64B, codec id), framing paket 12B + session packet, drain audio, 18 unit test hijau.
+- **Hasil uji device nyata** (POCO 2409FPCC4G, Android 16): `video h264`, `audio opus`, `session 1080x2400`, 24 paket video / 0,62 MiB dalam 6 detik, cleanup bersih (tidak ada `adb forward` atau proses server tersisa). `--max-size 1024` menghasilkan `session 460x1024`.
 - **M2 (berikutnya):** decode video (FFmpeg) + render window (SDL3), lalu kontrol.
 - Rencana detail: `docs/superpowers/plans/2026-12-16-rustdroid-m1-core-connection.md`.
 

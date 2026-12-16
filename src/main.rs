@@ -63,18 +63,39 @@ fn run(args: Args) -> Result<()> {
     adb.forward(&serial, port, &format!("localabstract:{socket}"))?;
 
     let child = adb.spawn_shell(&serial, &server::build_shell_command(&args, scid))?;
-    let _guard = Guard {
+    let mut guard = Guard {
         child,
         adb,
         serial,
         port,
     };
 
-    let mut video = connect(port)?;
+    let mut video = match connect_first(port) {
+        Ok(stream) => stream,
+        Err(err) => {
+            if let Some(status) = guard.child.try_wait().context("could not poll server")? {
+                bail!("scrcpy-server exited early ({status})");
+            }
+            return Err(err);
+        }
+    };
+    // The server accepts video, then audio, then control *before* it sends any
+    // metadata, so every socket must be connected before reading the handshake.
+    let mut audio = if args.no_audio {
+        None
+    } else {
+        Some(connect(port).context("could not open audio socket")?)
+    };
+
+    let _control = if args.no_control {
+        None
+    } else {
+        Some(connect(port).context("could not open control socket")?)
+    };
+
     video
         .set_read_timeout(Some(Duration::from_secs(15)))
         .context("could not set handshake timeout")?;
-    protocol::read_dummy(&mut video)?;
     let device_name = protocol::read_device_name(&mut video)?;
     let video_codec = protocol::read_codec_id(&mut video)?;
     video
@@ -84,23 +105,17 @@ fn run(args: Args) -> Result<()> {
     println!("model  : {device_name}");
     println!("video  : {}", video_codec.name());
 
-    let audio = if args.no_audio {
-        None
-    } else {
-        let mut stream = connect(port)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .context("could not set audio timeout")?;
-        let codec = protocol::read_codec_id(&mut stream)?;
-        stream.set_read_timeout(None)?;
-        println!("audio  : {}", codec.name());
-        Some(stream)
-    };
-
-    let _control = if args.no_control {
-        None
-    } else {
-        Some(connect(port).context("could not open control socket")?)
+    let audio = match audio.take() {
+        Some(mut stream) => {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .context("could not set audio timeout")?;
+            let codec = protocol::read_codec_id(&mut stream)?;
+            stream.set_read_timeout(None)?;
+            println!("audio  : {}", codec.name());
+            Some(stream)
+        }
+        None => None,
     };
 
     if let Some(audio) = audio {
@@ -220,6 +235,42 @@ fn free_port() -> Result<u16> {
     let port = listener.local_addr()?.port();
     drop(listener);
     Ok(port)
+}
+
+/// Connect to the first socket and consume the dummy byte the server writes.
+///
+/// The adb tunnel accepts the TCP connection before the device-side server is
+/// listening, so a successful `connect()` is not enough: the connection is
+/// closed immediately. scrcpy retries on the dummy byte, and so do we.
+fn connect_first(port: u16) -> Result<TcpStream> {
+    const ATTEMPTS: u32 = 100;
+    let mut last_error = None;
+
+    for attempt in 0..ATTEMPTS {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                match protocol::read_dummy(&mut stream) {
+                    Ok(()) => {
+                        stream
+                            .set_read_timeout(None)
+                            .context("could not clear read timeout")?;
+                        return Ok(stream);
+                    }
+                    Err(err) => last_error = Some(err),
+                }
+            }
+            Err(err) => last_error = Some(err.into()),
+        }
+
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    Err(last_error
+        .unwrap_or_else(|| anyhow::anyhow!("could not connect to the adb tunnel"))
+        .context(format!("could not reach the server on port {port}")))
 }
 
 fn connect(port: u16) -> Result<TcpStream> {
