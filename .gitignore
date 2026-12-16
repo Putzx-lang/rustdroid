@@ -6,3 +6,6 @@
 
 # Temporary design assets
 /.AssetSementara/
+
+# Vendored runtime binaries (see third_party/README.md)
+/third_party/ffmpeg/bin/*.dll

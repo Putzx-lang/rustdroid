@@ -1,9 +1,10 @@
-#![forbid(unsafe_code)]
-
 mod adb;
 mod cli;
+mod ffi;
 mod protocol;
 mod server;
+mod win32;
+mod yuv;
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -16,7 +17,9 @@ use clap::Parser;
 
 use adb::Adb;
 use cli::Args;
-use protocol::Header;
+use ffi::Decoder;
+use protocol::{Codec, Header};
+use win32::Window;
 
 const MAX_PACKET_SIZE: u32 = 64 * 1024 * 1024;
 
@@ -126,10 +129,35 @@ fn run(args: Args) -> Result<()> {
         });
     }
 
-    read_video(video, args.duration)
+    let mut window = if args.no_window {
+        None
+    } else {
+        Some(Window::new("rustdroid", 432, 960)?)
+    };
+
+    let mut decoder = match (window.is_some(), video_codec) {
+        (true, Codec::H264) => {
+            Some(Decoder::new().context("could not start the H.264 decoder")?)
+        }
+        (true, other) => {
+            println!(
+                "decode : {} not wired up yet, streaming packets without a picture",
+                other.name()
+            );
+            None
+        }
+        (false, _) => None,
+    };
+
+    read_video(video, args.duration, window.as_mut(), decoder.as_mut())
 }
 
-fn read_video(mut video: TcpStream, duration: Option<u64>) -> Result<()> {
+fn read_video(
+    mut video: TcpStream,
+    duration: Option<u64>,
+    mut window: Option<&mut Window>,
+    mut decoder: Option<&mut Decoder>,
+) -> Result<()> {
     let start = Instant::now();
     let mut packet = Vec::new();
     let mut stats = VideoStats::default();
@@ -137,6 +165,13 @@ fn read_video(mut video: TcpStream, duration: Option<u64>) -> Result<()> {
     loop {
         if let Some(seconds) = duration {
             if start.elapsed() >= Duration::from_secs(seconds) {
+                break;
+            }
+        }
+
+        if let Some(window) = window.as_deref_mut() {
+            if !window.pump() {
+                println!("window closed");
                 break;
             }
         }
@@ -180,21 +215,54 @@ fn read_video(mut video: TcpStream, duration: Option<u64>) -> Result<()> {
                 if let Some(pts) = pts {
                     stats.last_pts = pts;
                 }
+
+                let (Some(decoder), Some(window)) = (decoder.as_deref_mut(), window.as_deref_mut())
+                else {
+                    continue;
+                };
+
+                match decoder.decode(&packet) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            stats.decoded_frames += 1;
+                            let bgra = frame.to_bgra()?;
+                            if !window.present(bgra, frame.width as u32, frame.height as u32) {
+                                println!("window closed");
+                                print_video_stats(&stats);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if stats.decode_errors == 0 {
+                            eprintln!("decode: {err:#}");
+                        }
+                        stats.decode_errors += 1;
+                    }
+                }
             }
         }
     }
 
+    print_video_stats(&stats);
+    Ok(())
+}
+
+fn print_video_stats(stats: &VideoStats) {
     println!(
-        "video: {} packets, {:.2} MiB, {} key frames, {} config packets, {}x{}, last pts {}",
+        "video: {} packets, {:.2} MiB, {} key frames, {} config packets, {} frames decoded, {}x{}, last pts {}",
         stats.packets,
         stats.bytes as f64 / (1024.0 * 1024.0),
         stats.key_frames,
         stats.config_packets,
+        stats.decoded_frames,
         stats.width,
         stats.height,
         stats.last_pts
     );
-    Ok(())
+    if stats.decode_errors > 0 {
+        println!("decode: {} packets failed", stats.decode_errors);
+    }
 }
 
 fn drain(mut stream: TcpStream, label: &'static str) -> Result<()> {
@@ -225,6 +293,8 @@ struct VideoStats {
     bytes: u64,
     key_frames: u64,
     config_packets: u64,
+    decoded_frames: u64,
+    decode_errors: u64,
     width: u32,
     height: u32,
     last_pts: u64,

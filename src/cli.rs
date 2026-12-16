@@ -43,6 +43,10 @@ pub struct Args {
     #[arg(long)]
     pub port: Option<u16>,
 
+    /// Disable the video window (decode and count only).
+    #[arg(long)]
+    pub no_window: bool,
+
     /// Stop after this many seconds (mostly for diagnostics).
     #[arg(long)]
     pub duration: Option<u64>,

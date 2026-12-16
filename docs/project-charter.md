@@ -65,21 +65,12 @@ Catatan: token belum punya scope `workflow`. Perlu `gh auth refresh -s workflow`
 - `rustdroid` di **crates.io**: tersedia (belum dipakai). Belum diklaim.
 - GitHub: `Putzx-lang/rustdroid` kini dipakai proyek ini (private).
 
-## Langkah berikutnya
-
-1. Selesaikan keputusan lingkup: viewer layar saja vs mirror + kontrol + audio.
-2. Clone source scrcpy `v5.0.1` ke `D:\references\scrcpy` (di luar folder proyek).
-3. Salin `scrcpy-server`, `adb.exe` dari zip v5.0.1 ke `D:\rust-scrcpy\vendor\`.
-4. Tulis design doc (`docs/superpowers/specs/`) lalu rencana implementasi.
-5. Scaffold crate Rust, release pertama, lalu ubah repo jadi public.
-
 ## Status implementasi
 
 - **M1 selesai & teruji (2026-12-16):** crate Rust, CLI, discovery adb, push + launch `scrcpy-server` v5.0.1, tunnel `adb forward`, handshake (dummy byte, device name 64B, codec id), framing paket 12B + session packet, drain audio, 18 unit test hijau.
 - **Hasil uji device nyata** (POCO 2409FPCC4G, Android 16): `video h264`, `audio opus`, `session 1080x2400`, 24 paket video / 0,62 MiB dalam 6 detik, cleanup bersih (tidak ada `adb forward` atau proses server tersisa). `--max-size 1024` menghasilkan `session 460x1024`.
-- **M2 (berikutnya):** decode video (FFmpeg) + render window (SDL3), lalu kontrol.
-- Rencana detail: `docs/superpowers/plans/2026-12-16-rustdroid-m1-core-connection.md`.
-
+- **M2 (decode + window) — kode selesai, menunggu uji device:** decoder FFmpeg dimuat runtime dari `third_party/ffmpeg/bin` (tanpa dev package, tanpa unduhan), konversi YUV420P/NV12 → BGRA di Rust (tanpa `swscale`), jendela Win32 GDI (`StretchDIBits`) menggantikan SDL3 karena paket SDL3 devel tidak bisa diunduh pada jaringan saat ini. 24 unit test hijau; decoder terbukti terbuka dan menolak input sampah tanpa crash.
+- **Rencana detail:** `docs/superpowers/plans/2026-12-16-rustdroid-m1-core-connection.md` (M1), `docs/superpowers/plans/2026-12-16-rustdroid-m2-decode-window.md` (M2).
 
 ## Batasan
 
@@ -88,8 +79,7 @@ Catatan: token belum punya scope `workflow`. Perlu `gh auth refresh -s workflow`
 
 ## Langkah berikutnya
 
-1. Selesaikan keputusan lingkup: viewer layar saja vs mirror + kontrol + audio.
-2. Clone source scrcpy `v5.0.1` ke `D:\references\scrcpy` (di luar folder proyek).
-3. Salin `scrcpy-server`, `adb.exe` dari zip v5.0.1 ke `D:\rust-scrcpy\vendor\`.
-4. Tulis design doc (`docs/superpowers/specs/`) lalu rencana implementasi.
-5. Scaffold proyek + `LICENSE` + `NOTICE`, `git init`, buat repo GitHub, release pertama.
+1. Uji M2 di device nyata: jendela tampil, frame ter-decode, statistik `frames decoded` benar.
+2. Kontrol input (mouse/touch/keyboard) lewat control socket: `scrcpy-server` control message format.
+3. Audio playback (SDL3 atau WASAPI) setelah jaringan memungkinkan unduhan paket dev.
+4. Parity fitur mengikuti `replica/features.csv`.
