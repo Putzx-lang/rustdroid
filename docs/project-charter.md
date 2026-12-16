@@ -73,6 +73,14 @@ Catatan: token belum punya scope `workflow`. Perlu `gh auth refresh -s workflow`
 4. Tulis design doc (`docs/superpowers/specs/`) lalu rencana implementasi.
 5. Scaffold crate Rust, release pertama, lalu ubah repo jadi public.
 
+## Status implementasi
+
+- **M1 selesai (2026-12-16):** crate Rust, CLI, discovery adb, push + launch `scrcpy-server` v5.0.1, tunnel `adb forward`, handshake (dummy byte, device name 64B, codec id), framing paket 12B + session packet, drain audio, 18 unit test hijau.
+- **Belum diuji end-to-end** karena belum ada device terpasang.
+- **M2 (berikutnya):** decode video (FFmpeg) + render window (SDL3), lalu kontrol.
+- Rencana detail: `docs/superpowers/plans/2026-12-16-rustdroid-m1-core-connection.md`.
+
+
 ## Batasan
 
 - Tidak menyalin kode/aset/logo milik scrcpy; hanya meniru perilaku & protokol. Atribusi tetap wajib karena Apache-2.0 dan penggunaan `scrcpy-server`.
