@@ -22,6 +22,87 @@ const AV_PIX_FMT_YUV420P: c_int = 0;
 const AV_PIX_FMT_YUVJ420P: c_int = 12;
 const AV_PIX_FMT_NV12: c_int = 23;
 
+// AVSampleFormat values (libavutil/samplefmt.h).
+const AV_SAMPLE_FMT_U8: c_int = 0;
+const AV_SAMPLE_FMT_S16: c_int = 1;
+const AV_SAMPLE_FMT_S32: c_int = 2;
+const AV_SAMPLE_FMT_FLT: c_int = 3;
+const AV_SAMPLE_FMT_DBL: c_int = 4;
+const AV_SAMPLE_FMT_U8P: c_int = 5;
+const AV_SAMPLE_FMT_S16P: c_int = 6;
+const AV_SAMPLE_FMT_S32P: c_int = 7;
+const AV_SAMPLE_FMT_FLTP: c_int = 8;
+const AV_SAMPLE_FMT_DBLP: c_int = 9;
+
+/// Largest frame we accept from the audio decoder. A 120 ms Opus frame at
+/// 48 kHz is 5760 samples per channel; anything far beyond that means the
+/// frame header cannot be trusted, and copying it would read out of bounds.
+const MAX_AUDIO_FRAME_SAMPLES: c_int = 16_384;
+
+#[derive(Debug, PartialEq, Eq)]
+struct AudioFrameLayout {
+    channels: usize,
+    planar: bool,
+}
+
+/// Validate a decoded audio frame header before any sample is read.
+/// Pure logic so it can be unit-tested without the FFmpeg DLLs.
+fn audio_frame_layout(
+    format: c_int,
+    nb_samples: c_int,
+    linesize: [c_int; 2],
+    has_data: [bool; 2],
+) -> Result<AudioFrameLayout> {
+    let (planar, bytes_per_sample) = match format {
+        AV_SAMPLE_FMT_U8 => (false, 1usize),
+        AV_SAMPLE_FMT_S16 => (false, 2),
+        AV_SAMPLE_FMT_S32 | AV_SAMPLE_FMT_FLT => (false, 4),
+        AV_SAMPLE_FMT_DBL => (false, 8),
+        AV_SAMPLE_FMT_U8P => (true, 1),
+        AV_SAMPLE_FMT_S16P => (true, 2),
+        AV_SAMPLE_FMT_S32P | AV_SAMPLE_FMT_FLTP => (true, 4),
+        AV_SAMPLE_FMT_DBLP => (true, 8),
+        other => bail!("unsupported decoded audio sample format {other}"),
+    };
+    if nb_samples <= 0 || nb_samples > MAX_AUDIO_FRAME_SAMPLES {
+        bail!("implausible audio frame size {nb_samples} samples");
+    }
+    if !has_data[0] {
+        bail!("audio decoder produced a null data plane");
+    }
+    let nb = nb_samples as usize;
+    if planar {
+        let channels = if has_data[1] { 2 } else { 1 };
+        for plane in 0..channels {
+            let required = nb * bytes_per_sample;
+            if linesize[plane] > 0 && (linesize[plane] as usize) < required {
+                bail!(
+                    "audio plane {plane} linesize {} smaller than {required} bytes",
+                    linesize[plane]
+                );
+            }
+        }
+        Ok(AudioFrameLayout { channels, planar })
+    } else {
+        // Packed: scrcpy audio is stereo, but trust linesize over the
+        // assumption when it only fits one channel.
+        let stereo_bytes = nb * 2 * bytes_per_sample;
+        let mono_bytes = nb * bytes_per_sample;
+        let channels = if linesize[0] > 0 && (linesize[0] as usize) < stereo_bytes {
+            if (linesize[0] as usize) < mono_bytes {
+                bail!(
+                    "audio linesize {} smaller than one channel ({mono_bytes} bytes)",
+                    linesize[0]
+                );
+            }
+            1
+        } else {
+            2
+        };
+        Ok(AudioFrameLayout { channels, planar })
+    }
+}
+
 /// Leading fields of `AVFrame`, stable across FFmpeg 4â€“8.
 #[repr(C)]
 struct AvFramePrefix {
@@ -62,8 +143,24 @@ type StrError = unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int;
 /// `av_opt_set` from libavutil: set an AVCodecContext option by name, so
 /// low-delay flags can be applied without knowing the struct layout.
 type OptSet = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
-type OptSetBin = unsafe extern "C" fn(*mut c_void, *const c_char, *const u8, c_int, c_int) -> c_int;
-type OptGetInt = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int;
+type ParametersAlloc = unsafe extern "C" fn() -> *mut c_void;
+type ParametersFree = unsafe extern "C" fn(*mut *mut c_void);
+type ParametersTransfer = unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int;
+type Mallocz = unsafe extern "C" fn(usize) -> *mut c_void;
+type AvFree = unsafe extern "C" fn(*mut c_void);
+
+/// Leading fields of `AVCodecParameters` (libavcodec/codec_par.h), stable
+/// since the API was introduced: media type, codec id, codec tag, then
+/// extradata. Only these fields are touched, and only on a struct allocated
+/// by `avcodec_parameters_alloc`.
+#[repr(C)]
+struct AvCodecParametersPrefix {
+    codec_type: c_int,
+    codec_id: c_int,
+    codec_tag: u32,
+    extradata: *mut u8,
+    extradata_size: c_int,
+}
 
 #[derive(Default)]
 pub struct DecodedFrame {
@@ -301,8 +398,12 @@ struct Functions {
     new_packet: NewPacket,
     strerror: StrError,
     opt_set: Option<OptSet>,
-    opt_set_bin: Option<OptSetBin>,
-    opt_get_int: Option<OptGetInt>,
+    parameters_alloc: Option<ParametersAlloc>,
+    parameters_free: Option<ParametersFree>,
+    parameters_from_context: Option<ParametersTransfer>,
+    parameters_to_context: Option<ParametersTransfer>,
+    mallocz: Option<Mallocz>,
+    av_free: Option<AvFree>,
 }
 
 pub struct Decoder {
@@ -379,8 +480,24 @@ impl Decoder {
                     .context("av_strerror missing")?,
                 // Optional: older/other FFmpeg builds still decode without it.
                 opt_set: avutil.get(b"av_opt_set\0").ok().map(|symbol| *symbol),
-                opt_set_bin: avutil.get(b"av_opt_set_bin\0").ok().map(|symbol| *symbol),
-                opt_get_int: avutil.get(b"av_opt_get_int\0").ok().map(|symbol| *symbol),
+                parameters_alloc: avcodec
+                    .get(b"avcodec_parameters_alloc\0")
+                    .ok()
+                    .map(|symbol| *symbol),
+                parameters_free: avcodec
+                    .get(b"avcodec_parameters_free\0")
+                    .ok()
+                    .map(|symbol| *symbol),
+                parameters_from_context: avcodec
+                    .get(b"avcodec_parameters_from_context\0")
+                    .ok()
+                    .map(|symbol| *symbol),
+                parameters_to_context: avcodec
+                    .get(b"avcodec_parameters_to_context\0")
+                    .ok()
+                    .map(|symbol| *symbol),
+                mallocz: avutil.get(b"av_mallocz\0").ok().map(|symbol| *symbol),
+                av_free: avutil.get(b"av_free\0").ok().map(|symbol| *symbol),
             };
 
             let codec = find_decoder(codec_id);
@@ -404,6 +521,9 @@ impl Decoder {
             if low_delay {
                 decoder.apply_low_delay_options();
             }
+            if codec_id == AV_CODEC_ID_OPUS {
+                decoder.apply_opus_options();
+            }
             if let Some(extradata) = extradata {
                 decoder.set_extradata(extradata);
             }
@@ -422,28 +542,104 @@ impl Decoder {
         }
     }
 
-    /// Set codec extradata (e.g. OpusHead) by option name, avoiding any
-    /// AVCodecContext layout knowledge. Non-fatal: some decoders open fine
-    /// without it and fail per-packet instead, which the caller logs.
-    fn set_extradata(&self, extradata: &[u8]) {
-        let Some(opt_set_bin) = self.functions.opt_set_bin else {
-            eprintln!("audio: av_opt_set_bin unavailable, extradata not set");
+    /// Opus stream parameters, set by option name on the codec context
+    /// (which does carry an AVClass, unlike AVFrame). This mirrors upstream
+    /// scrcpy, which sets stereo layout + 48 kHz before opening and does
+    /// not feed the config packet to the decoder as extradata.
+    fn apply_opus_options(&self) {
+        let Some(opt_set) = self.functions.opt_set else {
             return;
         };
-        let status = unsafe {
-            opt_set_bin(
-                self.ctx,
-                c"extradata".as_ptr(),
-                extradata.as_ptr(),
-                extradata.len() as c_int,
-                0,
-            )
+        let options: [(&std::ffi::CStr, &std::ffi::CStr); 2] =
+            [(c"sample_rate", c"48000"), (c"ch_layout", c"stereo")];
+        for (name, value) in options {
+            let status = unsafe { opt_set(self.ctx, name.as_ptr(), value.as_ptr(), 0) };
+            if status < 0 {
+                eprintln!(
+                    "audio: could not set {}={} ({})",
+                    name.to_string_lossy(),
+                    value.to_string_lossy(),
+                    self.error_text(status)
+                );
+            }
+        }
+    }
+
+    /// Set codec extradata (OpusHead) through AVCodecParameters.
+    ///
+    /// `extradata` is not an AVOption on AVCodecContext, so the previous
+    /// `av_opt_set_bin(ctx, "extradata", ...)` always failed with
+    /// "Option not found". The supported route is: allocate parameters,
+    /// fill them from the context (so nothing else is clobbered), attach an
+    /// av_mallocz'd copy with AV_INPUT_BUFFER_PADDING_SIZE zeroed padding,
+    /// then transfer back into the context before avcodec_open2.
+    /// Non-fatal: on any failure the decoder still opens with the stereo /
+    /// 48 kHz options above, exactly like upstream scrcpy.
+    fn set_extradata(&self, extradata: &[u8]) {
+        const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
+        let (Some(alloc), Some(free), Some(from_context), Some(to_context), Some(mallocz)) = (
+            self.functions.parameters_alloc,
+            self.functions.parameters_free,
+            self.functions.parameters_from_context,
+            self.functions.parameters_to_context,
+            self.functions.mallocz,
+        ) else {
+            eprintln!("audio: codec parameters API unavailable, extradata not set");
+            return;
         };
-        if status < 0 {
+        if extradata.is_empty() || extradata.len() > 64 * 1024 {
             eprintln!(
-                "audio: could not set extradata ({})",
-                self.error_text(status)
+                "audio: ignoring implausible extradata ({} bytes)",
+                extradata.len()
             );
+            return;
+        }
+        unsafe {
+            let mut par = alloc();
+            if par.is_null() {
+                eprintln!("audio: avcodec_parameters_alloc failed, extradata not set");
+                return;
+            }
+            let status = from_context(par, self.ctx);
+            if status < 0 {
+                eprintln!(
+                    "audio: avcodec_parameters_from_context failed ({})",
+                    self.error_text(status)
+                );
+                free(&mut par);
+                return;
+            }
+            let buffer = mallocz(extradata.len() + AV_INPUT_BUFFER_PADDING_SIZE) as *mut u8;
+            if buffer.is_null() {
+                eprintln!("audio: av_mallocz failed, extradata not set");
+                free(&mut par);
+                return;
+            }
+            std::ptr::copy_nonoverlapping(extradata.as_ptr(), buffer, extradata.len());
+            let prefix = par as *mut AvCodecParametersPrefix;
+            // from_context may have allocated its own extradata; replacing
+            // the pointer without freeing would leak it. It is null for a
+            // fresh context, but do not rely on that silently.
+            if !(*prefix).extradata.is_null() {
+                eprintln!("audio: context already has extradata, keeping it");
+                if let Some(av_free) = self.functions.av_free {
+                    av_free(buffer as *mut c_void);
+                }
+                free(&mut par);
+                return;
+            }
+            (*prefix).extradata = buffer;
+            (*prefix).extradata_size = extradata.len() as c_int;
+            let status = to_context(self.ctx, par);
+            if status < 0 {
+                eprintln!(
+                    "audio: could not set extradata ({})",
+                    self.error_text(status)
+                );
+            } else {
+                println!("audio: Opus extradata set ({} bytes)", extradata.len());
+            }
+            free(&mut par);
         }
     }
 
@@ -466,6 +662,10 @@ impl Decoder {
                 bail!("av_new_packet failed: {message}");
             }
             let prefix = packet as *mut AvPacketPrefix;
+            if (*prefix).data.is_null() {
+                (self.functions.packet_free)(&mut packet);
+                bail!("av_new_packet returned a null data buffer");
+            }
             std::ptr::copy_nonoverlapping(data.as_ptr(), (*prefix).data, data.len());
             let mut status = (self.functions.send_packet)(self.ctx, packet);
             if status == AVERROR_EAGAIN {
@@ -500,43 +700,27 @@ impl Decoder {
     }
 
     unsafe fn copy_audio_frame(&self) -> Result<(Vec<f32>, u32)> {
-        // AVSampleFormat values (libavutil/samplefmt.h).
-        const AV_SAMPLE_FMT_U8: c_int = 0;
-        const AV_SAMPLE_FMT_S16: c_int = 1;
-        const AV_SAMPLE_FMT_S32: c_int = 2;
-        const AV_SAMPLE_FMT_FLT: c_int = 3;
-        const AV_SAMPLE_FMT_DBL: c_int = 4;
-        const AV_SAMPLE_FMT_U8P: c_int = 5;
-        const AV_SAMPLE_FMT_S16P: c_int = 6;
-        const AV_SAMPLE_FMT_S32P: c_int = 7;
-        const AV_SAMPLE_FMT_FLTP: c_int = 8;
-        const AV_SAMPLE_FMT_DBLP: c_int = 9;
+        // Always unref, including on validation failure: reusing a frame
+        // that still holds references is an FFmpeg API violation.
+        let result = unsafe { self.copy_audio_frame_inner() };
+        unsafe { (self.functions.frame_unref)(self.frame) };
+        result
+    }
 
+    unsafe fn copy_audio_frame_inner(&self) -> Result<(Vec<f32>, u32)> {
         let prefix = self.frame as *const AvFramePrefix;
         let nb_samples = unsafe { (*prefix).nb_samples };
         let format = unsafe { (*prefix).format };
-        if nb_samples <= 0 {
-            bail!("audio decoder produced an empty frame");
-        }
+        let linesize = [unsafe { (*prefix).linesize[0] }, unsafe {
+            (*prefix).linesize[1]
+        }];
+        let has_data = [
+            !unsafe { (*prefix).data[0] }.is_null(),
+            !unsafe { (*prefix).data[1] }.is_null(),
+        ];
+        let layout = audio_frame_layout(format, nb_samples, linesize, has_data)?;
         let nb_samples = nb_samples as usize;
-        let planar = matches!(
-            format,
-            AV_SAMPLE_FMT_U8P
-                | AV_SAMPLE_FMT_S16P
-                | AV_SAMPLE_FMT_S32P
-                | AV_SAMPLE_FMT_FLTP
-                | AV_SAMPLE_FMT_DBLP
-        );
-        // scrcpy audio is stereo; a second plane (planar) or a non-null
-        // second data pointer is the channel signal we can read without
-        // AVFrame layout beyond the stable prefix.
-        let channels = if planar && !unsafe { (*prefix).data[1] }.is_null() {
-            2
-        } else if planar {
-            1
-        } else {
-            2 // packed Opus output from FFmpeg is stereo for scrcpy streams
-        };
+        let (channels, planar) = (layout.channels, layout.planar);
 
         let read_sample = |channel: usize, index: usize| -> f32 {
             let (plane, offset) = if planar {
@@ -545,6 +729,8 @@ impl Decoder {
                 (0, index * channels + channel.min(channels - 1))
             };
             let data = unsafe { (*prefix).data[plane] };
+            // audio_frame_layout already rejected null planes; keep the
+            // check so this closure can never dereference null on its own.
             if data.is_null() {
                 return 0.0;
             }
@@ -568,41 +754,19 @@ impl Decoder {
             }
         };
 
-        if !matches!(
-            format,
-            AV_SAMPLE_FMT_U8
-                | AV_SAMPLE_FMT_S16
-                | AV_SAMPLE_FMT_S32
-                | AV_SAMPLE_FMT_FLT
-                | AV_SAMPLE_FMT_DBL
-                | AV_SAMPLE_FMT_U8P
-                | AV_SAMPLE_FMT_S16P
-                | AV_SAMPLE_FMT_S32P
-                | AV_SAMPLE_FMT_FLTP
-                | AV_SAMPLE_FMT_DBLP
-        ) {
-            bail!("unsupported decoded audio sample format {format}");
-        }
-
         let mut samples = Vec::with_capacity(nb_samples * 2);
         for index in 0..nb_samples {
             samples.push(read_sample(0, index).clamp(-1.0, 1.0));
             samples.push(read_sample(1, index).clamp(-1.0, 1.0));
         }
 
-        // Sample rate by option name; scrcpy Opus is 48 kHz, which is also
-        // the fallback when the option is unavailable.
-        let mut sample_rate = 48_000u32;
-        if let Some(opt_get_int) = self.functions.opt_get_int {
-            let mut value: i64 = 0;
-            let status = unsafe { opt_get_int(self.frame, c"sample_rate".as_ptr(), 0, &mut value) };
-            if status >= 0 && value > 0 {
-                sample_rate = value as u32;
-            }
-        }
-
-        unsafe { (self.functions.frame_unref)(self.frame) };
-        Ok((samples, sample_rate))
+        // Opus always decodes at 48 kHz and the context was opened with
+        // sample_rate=48000. Do NOT read this back with av_opt_get_int on
+        // the AVFrame: AVFrame has no AVClass at offset 0 (its first field
+        // is the data plane pointer array), so av_opt_* would interpret a
+        // sample buffer address as an AVClass and dereference garbage.
+        // That was the STATUS_ACCESS_VIOLATION on the first audio frame.
+        Ok((samples, 48_000))
     }
 
     /// Ask FFmpeg for the lowest-latency decode it can do, the same way
@@ -851,6 +1015,47 @@ fn locate_ffmpeg_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_layout_accepts_planar_stereo_float() {
+        let layout = audio_frame_layout(AV_SAMPLE_FMT_FLTP, 960, [3840, 3840], [true, true])
+            .expect("valid planar stereo frame");
+        assert_eq!(
+            layout,
+            AudioFrameLayout {
+                channels: 2,
+                planar: true
+            }
+        );
+    }
+
+    #[test]
+    fn audio_layout_rejects_garbage_headers() {
+        // Unknown format, empty frame, absurd size, null plane, and a
+        // linesize too small for the claimed samples must all be refused
+        // before any sample pointer is dereferenced.
+        assert!(audio_frame_layout(99, 960, [3840, 3840], [true, true]).is_err());
+        assert!(audio_frame_layout(AV_SAMPLE_FMT_FLTP, 0, [0, 0], [true, true]).is_err());
+        assert!(
+            audio_frame_layout(AV_SAMPLE_FMT_FLTP, 1_000_000, [3840, 3840], [true, true]).is_err()
+        );
+        assert!(audio_frame_layout(AV_SAMPLE_FMT_FLTP, 960, [3840, 3840], [false, true]).is_err());
+        assert!(audio_frame_layout(AV_SAMPLE_FMT_FLTP, 960, [100, 3840], [true, true]).is_err());
+        assert!(audio_frame_layout(AV_SAMPLE_FMT_S16, 960, [100, 0], [true, false]).is_err());
+    }
+
+    #[test]
+    fn audio_layout_infers_mono_from_packed_linesize() {
+        let layout = audio_frame_layout(AV_SAMPLE_FMT_S16, 960, [1920, 0], [true, false])
+            .expect("valid packed mono frame");
+        assert_eq!(
+            layout,
+            AudioFrameLayout {
+                channels: 1,
+                planar: false
+            }
+        );
+    }
 
     fn dlls_available() -> bool {
         locate_ffmpeg_dir().is_ok()

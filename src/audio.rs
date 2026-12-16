@@ -270,6 +270,13 @@ fn playback_loop_inner(
                 let data = render
                     .GetBuffer(available)
                     .context("IAudioRenderClient::GetBuffer failed")?;
+                if data.is_null() {
+                    // Never copy into a null device buffer. Release the
+                    // frames we asked for and stop playback cleanly;
+                    // video/control keep running without audio.
+                    let _ = render.ReleaseBuffer(available, 0);
+                    bail!("IAudioRenderClient::GetBuffer returned null");
+                }
                 let samples_needed = available as usize * CHANNELS as usize;
                 scratch.resize(samples_needed, 0.0);
                 if let Ok(mut ring) = ring.lock() {
