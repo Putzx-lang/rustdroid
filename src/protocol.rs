@@ -87,15 +87,6 @@ pub enum Header {
     },
 }
 
-impl Header {
-    pub fn payload_size(self) -> u32 {
-        match self {
-            Self::Session { .. } => 0,
-            Self::Media { size, .. } => size,
-        }
-    }
-}
-
 pub fn parse_header(buf: &[u8; PACKET_HEADER_LEN]) -> Result<Header> {
     if buf[0] & 0x80 != 0 {
         return Ok(Header::Session {
@@ -125,16 +116,22 @@ pub fn parse_header(buf: &[u8; PACKET_HEADER_LEN]) -> Result<Header> {
 }
 
 /// Read one packet header, or `None` on a clean end of stream.
+///
+/// One read loop for the whole 12-byte header (the old version issued a
+/// 1-byte `read_exact` plus an 11-byte one per packet). A clean EOF before
+/// the first byte is `None`; EOF mid-header is an error.
 pub fn read_header(reader: &mut impl Read) -> Result<Option<Header>> {
     let mut buf = [0u8; PACKET_HEADER_LEN];
-    match reader.read_exact(&mut buf[..1]) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err).context("could not read packet header"),
+    let mut filled = 0;
+    while filled < PACKET_HEADER_LEN {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => bail!("truncated packet header"),
+            Ok(read) => filled += read,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("could not read packet header"),
+        }
     }
-    reader
-        .read_exact(&mut buf[1..])
-        .context("truncated packet header")?;
     Ok(Some(parse_header(&buf)?))
 }
 
@@ -241,7 +238,10 @@ mod tests {
         let mut buf = [0u8; DEVICE_NAME_LEN];
         buf[..name.len()].copy_from_slice(name);
 
-        assert_eq!(read_device_name(&mut Cursor::new(buf)).unwrap(), "Pixel 9 Pro");
+        assert_eq!(
+            read_device_name(&mut Cursor::new(buf)).unwrap(),
+            "Pixel 9 Pro"
+        );
     }
 
     #[test]

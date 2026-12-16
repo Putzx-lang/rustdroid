@@ -13,6 +13,7 @@ use anyhow::Result;
 
 /// Scale one plane of 8-bit samples. The output is tightly packed
 /// (`dst_width` bytes per row).
+#[allow(dead_code)] // allocating convenience wrapper, used by tests/benches
 pub fn scale_plane(
     src: &[u8],
     src_stride: usize,
@@ -21,6 +22,37 @@ pub fn scale_plane(
     dst_width: usize,
     dst_height: usize,
 ) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut columns = Vec::new();
+    scale_plane_into(
+        src,
+        src_stride,
+        src_width,
+        src_height,
+        dst_width,
+        dst_height,
+        &mut out,
+        &mut columns,
+    )?;
+    Ok(out)
+}
+
+/// [`scale_plane`] into caller-owned buffers.
+///
+/// The video path scales three planes per frame; allocating the output and
+/// the column-span table every time was pure allocator churn on the hot path.
+/// Both buffers are reused here (the span table is only rebuilt, in place).
+#[allow(clippy::too_many_arguments)]
+pub fn scale_plane_into(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_width: usize,
+    dst_height: usize,
+    out: &mut Vec<u8>,
+    columns: &mut Vec<(usize, usize)>,
+) -> Result<()> {
     anyhow::ensure!(
         src_width > 0 && src_height > 0,
         "empty source plane ({src_width}x{src_height})"
@@ -38,7 +70,7 @@ pub fn scale_plane(
         "source plane buffer is too small for {src_width}x{src_height} at stride {src_stride}"
     );
 
-    let mut out = vec![0u8; dst_width * dst_height];
+    crate::yuv::resize_uninit(out, dst_width * dst_height);
 
     if src_width == dst_width && src_height == dst_height {
         for row in 0..dst_height {
@@ -46,12 +78,11 @@ pub fn scale_plane(
             out[row * dst_width..(row + 1) * dst_width]
                 .copy_from_slice(&src[start..start + dst_width]);
         }
-        return Ok(out);
+        return Ok(());
     }
 
-    let columns: Vec<(usize, usize)> = (0..dst_width)
-        .map(|x| span(x, dst_width, src_width))
-        .collect();
+    columns.clear();
+    columns.extend((0..dst_width).map(|x| span(x, dst_width, src_width)));
 
     for dy in 0..dst_height {
         let (y0, y1) = span(dy, dst_height, src_height);
@@ -70,7 +101,7 @@ pub fn scale_plane(
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Source range `[start, end)` covered by destination index `index`.
@@ -78,7 +109,7 @@ pub fn scale_plane(
 /// Rounding up the end keeps every source sample covered when upscaling.
 fn span(index: usize, dst_len: usize, src_len: usize) -> (usize, usize) {
     let start = index * src_len / dst_len;
-    let end = (((index + 1) * src_len + dst_len - 1) / dst_len).min(src_len);
+    let end = ((index + 1) * src_len).div_ceil(dst_len).min(src_len);
     (start, end.max(start + 1))
 }
 
@@ -115,6 +146,18 @@ mod tests {
         let src = [1u8, 2, 3, 99, 4, 5, 6, 99];
         let out = scale_plane(&src, 4, 3, 2, 3, 2).unwrap();
         assert_eq!(out, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn into_variant_reuses_buffers() {
+        let src = [7u8; 8 * 8];
+        let mut out = vec![0u8; 3 * 5];
+        let mut columns = Vec::with_capacity(3);
+        let out_ptr = out.as_ptr();
+        scale_plane_into(&src, 8, 8, 8, 3, 5, &mut out, &mut columns).unwrap();
+        assert_eq!(out.as_ptr(), out_ptr);
+        assert!(out.iter().all(|&value| value == 7));
+        assert_eq!(columns.len(), 3);
     }
 
     #[test]
