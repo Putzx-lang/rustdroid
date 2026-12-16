@@ -34,6 +34,7 @@ fn pixel(y: u8, d: i32, e: i32, out: &mut [u8]) {
 }
 
 /// Convert a planar YUV420P frame to BGRA (alpha 255).
+#[allow(dead_code)] // allocating convenience wrapper, used by tests/benches
 pub fn yuv420p_to_bgra(
     width: usize,
     height: usize,
@@ -41,7 +42,23 @@ pub fn yuv420p_to_bgra(
     u: Plane<'_>,
     v: Plane<'_>,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; width * height * 4];
+    let mut out = Vec::new();
+    yuv420p_to_bgra_into(width, height, y, u, v, &mut out);
+    out
+}
+
+/// [`yuv420p_to_bgra`] into a caller-owned buffer, so the per-frame path can
+/// reuse one allocation instead of allocating (and zeroing) a fresh frame
+/// buffer 60 times a second. Every output byte is overwritten.
+pub fn yuv420p_to_bgra_into(
+    width: usize,
+    height: usize,
+    y: Plane<'_>,
+    u: Plane<'_>,
+    v: Plane<'_>,
+    out: &mut Vec<u8>,
+) {
+    resize_uninit(out, width * height * 4);
     let pairs = width / 2;
 
     for row in 0..height {
@@ -57,7 +74,12 @@ pub fn yuv420p_to_bgra(
             let offset = index * 8;
 
             pixel(y_row[index * 2], d, e, &mut out_row[offset..offset + 4]);
-            pixel(y_row[index * 2 + 1], d, e, &mut out_row[offset + 4..offset + 8]);
+            pixel(
+                y_row[index * 2 + 1],
+                d,
+                e,
+                &mut out_row[offset + 4..offset + 8],
+            );
         }
 
         if width % 2 == 1 {
@@ -67,13 +89,25 @@ pub fn yuv420p_to_bgra(
             pixel(y_row[last], d, e, &mut out_row[last * 4..]);
         }
     }
-
-    out
 }
 
 /// Convert an NV12 frame (full-size Y plane + interleaved UV plane) to BGRA.
+#[allow(dead_code)] // allocating convenience wrapper, used by tests/benches
 pub fn nv12_to_bgra(width: usize, height: usize, y: Plane<'_>, uv: Plane<'_>) -> Vec<u8> {
-    let mut out = vec![0u8; width * height * 4];
+    let mut out = Vec::new();
+    nv12_to_bgra_into(width, height, y, uv, &mut out);
+    out
+}
+
+/// [`nv12_to_bgra`] into a caller-owned, reusable buffer.
+pub fn nv12_to_bgra_into(
+    width: usize,
+    height: usize,
+    y: Plane<'_>,
+    uv: Plane<'_>,
+    out: &mut Vec<u8>,
+) {
+    resize_uninit(out, width * height * 4);
     let pairs = width / 2;
 
     for row in 0..height {
@@ -87,7 +121,12 @@ pub fn nv12_to_bgra(width: usize, height: usize, y: Plane<'_>, uv: Plane<'_>) ->
             let offset = index * 8;
 
             pixel(y_row[index * 2], d, e, &mut out_row[offset..offset + 4]);
-            pixel(y_row[index * 2 + 1], d, e, &mut out_row[offset + 4..offset + 8]);
+            pixel(
+                y_row[index * 2 + 1],
+                d,
+                e,
+                &mut out_row[offset + 4..offset + 8],
+            );
         }
 
         if width % 2 == 1 {
@@ -97,8 +136,18 @@ pub fn nv12_to_bgra(width: usize, height: usize, y: Plane<'_>, uv: Plane<'_>) ->
             pixel(y_row[last], d, e, &mut out_row[last * 4..]);
         }
     }
+}
 
-    out
+/// Size `out` to `len` without zeroing bytes the caller is about to overwrite.
+///
+/// `Vec::resize` zero-fills the grown region; at frame sizes that is a wasted
+/// memset per frame. When the buffer already has the right length (the steady
+/// state) this is a no-op and the existing allocation is reused as-is.
+pub(crate) fn resize_uninit(out: &mut Vec<u8>, len: usize) {
+    if out.len() != len {
+        out.clear();
+        out.resize(len, 0);
+    }
 }
 
 #[cfg(test)]
@@ -117,9 +166,18 @@ mod tests {
         let black = yuv420p_to_bgra(
             width,
             height,
-            Plane { data: &flat_plane(16, 4), stride: 2 },
-            Plane { data: &flat_plane(128, 1), stride: 1 },
-            Plane { data: &flat_plane(128, 1), stride: 1 },
+            Plane {
+                data: &flat_plane(16, 4),
+                stride: 2,
+            },
+            Plane {
+                data: &flat_plane(128, 1),
+                stride: 1,
+            },
+            Plane {
+                data: &flat_plane(128, 1),
+                stride: 1,
+            },
         );
         assert_eq!(black.len(), width * height * 4);
         assert_eq!(&black[..4], &[0, 0, 0, 255]);
@@ -127,9 +185,18 @@ mod tests {
         let white = yuv420p_to_bgra(
             width,
             height,
-            Plane { data: &flat_plane(235, 4), stride: 2 },
-            Plane { data: &flat_plane(128, 1), stride: 1 },
-            Plane { data: &flat_plane(128, 1), stride: 1 },
+            Plane {
+                data: &flat_plane(235, 4),
+                stride: 2,
+            },
+            Plane {
+                data: &flat_plane(128, 1),
+                stride: 1,
+            },
+            Plane {
+                data: &flat_plane(128, 1),
+                stride: 1,
+            },
         );
         assert_eq!(&white[..4], &[255, 255, 255, 255]);
     }
@@ -143,9 +210,18 @@ mod tests {
         let out = yuv420p_to_bgra(
             width,
             height,
-            Plane { data: &y, stride: 4 },
-            Plane { data: &[128, 0], stride: 2 },
-            Plane { data: &[128, 0], stride: 2 },
+            Plane {
+                data: &y,
+                stride: 4,
+            },
+            Plane {
+                data: &[128, 0],
+                stride: 2,
+            },
+            Plane {
+                data: &[128, 0],
+                stride: 2,
+            },
         );
         assert_eq!(&out[..4], &[0, 0, 0, 255]);
         assert_eq!(&out[8..12], &[0, 0, 0, 255]);
@@ -156,8 +232,14 @@ mod tests {
         let out = nv12_to_bgra(
             2,
             2,
-            Plane { data: &[16, 16, 16, 16], stride: 2 },
-            Plane { data: &[128, 128], stride: 2 },
+            Plane {
+                data: &[16, 16, 16, 16],
+                stride: 2,
+            },
+            Plane {
+                data: &[128, 128],
+                stride: 2,
+            },
         );
         assert_eq!(&out[..4], &[0, 0, 0, 255]);
     }
@@ -168,9 +250,18 @@ mod tests {
         let out = yuv420p_to_bgra(
             2,
             2,
-            Plane { data: &[81, 81, 81, 81], stride: 2 },
-            Plane { data: &[90], stride: 1 },
-            Plane { data: &[240], stride: 1 },
+            Plane {
+                data: &[81, 81, 81, 81],
+                stride: 2,
+            },
+            Plane {
+                data: &[90],
+                stride: 1,
+            },
+            Plane {
+                data: &[240],
+                stride: 1,
+            },
         );
         let b = out[0];
         let g = out[1];
@@ -181,14 +272,50 @@ mod tests {
     }
 
     #[test]
+    fn into_variant_reuses_the_buffer() {
+        let mut out = vec![0xaa; 2 * 2 * 4];
+        let capacity = out.capacity();
+        let ptr = out.as_ptr();
+        yuv420p_to_bgra_into(
+            2,
+            2,
+            Plane {
+                data: &[16; 4],
+                stride: 2,
+            },
+            Plane {
+                data: &[128],
+                stride: 1,
+            },
+            Plane {
+                data: &[128],
+                stride: 1,
+            },
+            &mut out,
+        );
+        assert_eq!(out.capacity(), capacity);
+        assert_eq!(out.as_ptr(), ptr);
+        assert!(out.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 255]));
+    }
+
+    #[test]
     fn handles_odd_widths() {
         // 3x2 frame: the last column shares the chroma sample of column 2.
         let out = yuv420p_to_bgra(
             3,
             2,
-            Plane { data: &[16u8; 6], stride: 3 },
-            Plane { data: &[128, 128], stride: 2 },
-            Plane { data: &[128, 128], stride: 2 },
+            Plane {
+                data: &[16u8; 6],
+                stride: 3,
+            },
+            Plane {
+                data: &[128, 128],
+                stride: 2,
+            },
+            Plane {
+                data: &[128, 128],
+                stride: 2,
+            },
         );
         assert_eq!(out.len(), 3 * 2 * 4);
         assert!(out.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 255]));

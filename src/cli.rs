@@ -7,6 +7,22 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Low-latency defaults tuned for a weak laptop; all overridable on the CLI.
+/// See the field docs on [`Args`] for the reasoning.
+pub const DEFAULT_MAX_SIZE: u16 = 1024;
+pub const DEFAULT_VIDEO_BIT_RATE: u32 = 4_000_000;
+pub const DEFAULT_MAX_FPS: f32 = 60.0;
+
+fn parse_max_fps(value: &str) -> Result<f32, String> {
+    let fps: f32 = value
+        .parse()
+        .map_err(|_| format!("invalid frame rate: {value}"))?;
+    if !fps.is_finite() || fps < 0.0 {
+        return Err(format!("frame rate must be >= 0: {value}"));
+    }
+    Ok(fps)
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "rustdroid",
@@ -24,12 +40,29 @@ pub struct Args {
     pub adb: Option<PathBuf>,
 
     /// Maximum video dimension (both width and height are bounded).
-    #[arg(long)]
-    pub max_size: Option<u16>,
+    ///
+    /// The default caps a 1080x2400 phone at 460x1024: a quarter of the
+    /// pixels to decode, scale, convert and blit on the PC, which is the
+    /// single biggest latency lever on a weak laptop. `0` means unlimited
+    /// (the scrcpy-server default, i.e. full device resolution).
+    #[arg(long, default_value_t = DEFAULT_MAX_SIZE)]
+    pub max_size: u16,
 
     /// Video bit rate in bits per second.
-    #[arg(long)]
-    pub video_bit_rate: Option<u32>,
+    ///
+    /// Default 4 Mbit/s (scrcpy-server defaults to 8 Mbit/s at full
+    /// resolution). At the default capped size this is generous per pixel
+    /// while halving the bytes that can queue up in the adb tunnel.
+    #[arg(long, default_value_t = DEFAULT_VIDEO_BIT_RATE)]
+    pub video_bit_rate: u32,
+
+    /// Maximum video frame rate.
+    ///
+    /// Default 60: phones with 90/120 Hz panels otherwise make the PC decode
+    /// and convert frames it cannot even display. Lower it (e.g. 30) on a
+    /// very weak machine; `0` means unlimited.
+    #[arg(long, default_value_t = DEFAULT_MAX_FPS, value_parser = parse_max_fps)]
+    pub max_fps: f32,
 
     /// Disable audio forwarding.
     #[arg(long)]
@@ -69,8 +102,8 @@ mod tests {
         ]);
 
         assert_eq!(args.serial.as_deref(), Some("emulator-5554"));
-        assert_eq!(args.max_size, Some(1024));
-        assert_eq!(args.video_bit_rate, Some(8_000_000));
+        assert_eq!(args.max_size, 1024);
+        assert_eq!(args.video_bit_rate, 8_000_000);
         assert!(!args.no_audio);
     }
 
@@ -81,5 +114,23 @@ mod tests {
         assert!(!args.no_audio);
         assert!(!args.no_control);
         assert_eq!(args.duration, None);
+    }
+
+    #[test]
+    fn defaults_are_low_latency() {
+        let args = Args::parse_from(["rustdroid"]);
+
+        assert_eq!(args.max_size, DEFAULT_MAX_SIZE);
+        assert_eq!(args.video_bit_rate, DEFAULT_VIDEO_BIT_RATE);
+        assert_eq!(args.max_fps, DEFAULT_MAX_FPS);
+    }
+
+    #[test]
+    fn zero_means_unlimited_and_fractional_fps_parses() {
+        let args = Args::parse_from(["rustdroid", "--max-size", "0", "--max-fps", "29.97"]);
+        assert_eq!(args.max_size, 0);
+        assert!((args.max_fps - 29.97).abs() < f32::EPSILON);
+
+        assert!(Args::try_parse_from(["rustdroid", "--max-fps", "-30"]).is_err());
     }
 }

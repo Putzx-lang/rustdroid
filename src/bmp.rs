@@ -22,8 +22,8 @@ pub fn write_bgra(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result
     let image_size = expected as u32;
     let file_size = 14 + 40 + image_size;
 
-    let file = File::create(path)
-        .with_context(|| format!("could not create {}", path.display()))?;
+    let file =
+        File::create(path).with_context(|| format!("could not create {}", path.display()))?;
     let mut out = BufWriter::new(file);
 
     // BITMAPFILEHEADER

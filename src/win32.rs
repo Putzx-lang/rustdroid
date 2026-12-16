@@ -13,8 +13,9 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, EndPaint,
-    InvalidateRect, PAINTSTRUCT, SRCCOPY, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLORONCOLOR, DIB_RGB_COLORS, EndPaint,
+    GetDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SetBrushOrgEx, SetDIBitsToDevice,
+    SetStretchBltMode, StretchDIBits,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, MSG, PM_REMOVE, PeekMessageW,
@@ -96,21 +97,32 @@ impl Window {
         (width, height)
     }
 
-    /// Store a new frame and repaint. Returns `false` once the window closes.
-    pub fn present(&mut self, bgra: Vec<u8>, width: u32, height: u32) -> bool {
-        {
-            let mut slot = FRAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *slot = Some(Frame {
+    /// Store a new frame and paint it immediately.
+    ///
+    /// Painting directly with `GetDC` instead of `InvalidateRect` + waiting
+    /// for `WM_PAINT` removes a message-queue round trip from the frame path;
+    /// `WM_PAINT` still repaints the stored frame on expose/resize. Returns
+    /// the previous frame's buffer so the caller can recycle the allocation.
+    pub fn present(&mut self, bgra: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
+        let previous = {
+            let mut slot = FRAME
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.replace(Frame {
                 bgra,
                 width: width as i32,
                 height: height as i32,
-            });
-        }
+            })
+        };
 
         unsafe {
-            InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            let hdc = GetDC(self.hwnd);
+            if !hdc.is_null() {
+                paint_frame(hdc, self.hwnd);
+                ReleaseDC(self.hwnd, hdc);
+            }
         }
-        self.pump()
+        previous.map(|frame| frame.bgra)
     }
 
     /// Process pending window messages. Returns `false` once the window closes.
@@ -164,63 +176,92 @@ unsafe extern "system" fn window_proc(
 unsafe fn paint(hwnd: HWND) {
     let mut paint_struct: PAINTSTRUCT = unsafe { std::mem::zeroed() };
     let hdc = unsafe { BeginPaint(hwnd, &mut paint_struct) };
+    unsafe { paint_frame(hdc, hwnd) };
+    unsafe { EndPaint(hwnd, &paint_struct) };
+}
 
+/// Blit the stored frame to `hdc`, covering the whole client area.
+///
+/// Frames arrive already scaled to the client size, so the common case is a
+/// 1:1 `SetDIBitsToDevice` copy; `StretchDIBits` is only the fallback for a
+/// size mismatch (e.g. mid-resize). This is still a CPU blit through GDI --
+/// there is no GPU texture path in this renderer, which is the main reason
+/// the source size is capped by default (see `--max-size`).
+unsafe fn paint_frame(hdc: windows_sys::Win32::Graphics::Gdi::HDC, hwnd: HWND) {
     let mut client: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(hwnd, &mut client) };
     let target_width = client.right - client.left;
     let target_height = client.bottom - client.top;
-
-    let frame = FRAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    if let Some(frame) = frame.as_ref() {
-        if target_width > 0 && target_height > 0 {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: frame.width,
-                    // Negative height: top-down rows, matching decoded output.
-                    biHeight: -frame.height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD {
-                    rgbBlue: 0,
-                    rgbGreen: 0,
-                    rgbRed: 0,
-                    rgbReserved: 0,
-                }],
-            };
-
-            unsafe {
-                SetStretchBltMode(hdc, COLORONCOLOR);
-                SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
-                StretchDIBits(
-                    hdc,
-                    0,
-                    0,
-                    target_width,
-                    target_height,
-                    0,
-                    0,
-                    frame.width,
-                    frame.height,
-                    frame.bgra.as_ptr() as *const c_void,
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            }
-        }
+    if target_width <= 0 || target_height <= 0 {
+        return;
     }
 
-    drop(frame);
-    unsafe { EndPaint(hwnd, &paint_struct) };
+    let frame = FRAME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(frame) = frame.as_ref() else {
+        return;
+    };
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: frame.width,
+            // Negative height: top-down rows, matching decoded output.
+            biHeight: -frame.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
+    };
+
+    unsafe {
+        if frame.width == target_width && frame.height == target_height {
+            SetDIBitsToDevice(
+                hdc,
+                0,
+                0,
+                target_width as u32,
+                target_height as u32,
+                0,
+                0,
+                0,
+                frame.height as u32,
+                frame.bgra.as_ptr() as *const c_void,
+                &info,
+                DIB_RGB_COLORS,
+            );
+        } else {
+            SetStretchBltMode(hdc, COLORONCOLOR);
+            SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
+            StretchDIBits(
+                hdc,
+                0,
+                0,
+                target_width,
+                target_height,
+                0,
+                0,
+                frame.width,
+                frame.height,
+                frame.bgra.as_ptr() as *const c_void,
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -231,12 +272,7 @@ fn wide(text: &str) -> Vec<u16> {
 fn work_area() -> RECT {
     let mut area: RECT = unsafe { std::mem::zeroed() };
     let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            &mut area as *mut RECT as *mut c_void,
-            0,
-        )
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut RECT as *mut c_void, 0)
     };
 
     if ok == 0 || area.right <= area.left || area.bottom <= area.top {

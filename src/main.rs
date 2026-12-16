@@ -2,6 +2,7 @@ mod adb;
 mod bmp;
 mod cli;
 mod ffi;
+mod latest;
 mod packet_merger;
 mod protocol;
 mod scale;
@@ -13,6 +14,8 @@ use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -21,6 +24,7 @@ use clap::Parser;
 use adb::Adb;
 use cli::Args;
 use ffi::Decoder;
+use latest::LatestSlot;
 use protocol::{Codec, Header};
 use win32::Window;
 
@@ -140,10 +144,8 @@ fn run(args: Args) -> Result<()> {
 
     let dump_frame = std::env::var_os("RUSTDROID_DUMP_FRAME").map(PathBuf::from);
 
-    let mut decoder = match (window.is_some() || dump_frame.is_some(), video_codec) {
-        (true, Codec::H264) => {
-            Some(Decoder::new().context("could not start the H.264 decoder")?)
-        }
+    let decoder = match (window.is_some() || dump_frame.is_some(), video_codec) {
+        (true, Codec::H264) => Some(Decoder::new().context("could not start the H.264 decoder")?),
         (true, other) => {
             println!(
                 "decode : {} not wired up yet, streaming packets without a picture",
@@ -154,22 +156,177 @@ fn run(args: Args) -> Result<()> {
         (false, _) => None,
     };
 
-    read_video(
-        video,
-        args.duration,
-        window.as_mut(),
-        decoder.as_mut(),
-        dump_frame.as_deref(),
-    )
+    read_video(video, args.duration, window.as_mut(), decoder, dump_frame)
 }
 
+/// A converted frame ready to blit, with its buffer owned so it can be
+/// recycled back to the converter thread after presentation.
+struct BgraFrame {
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+/// Pipeline: socket+decode thread -> latest-frame slot -> convert thread ->
+/// latest-frame slot -> UI thread (this one).
+///
+/// The old design did everything serially on the UI thread: blocking socket
+/// read, decode, plane copies, scale, YUV->BGRA, blit, then pump messages.
+/// Whenever decode+convert+blit took longer than the frame interval, packets
+/// piled up in the socket/adb tunnel and latency grew without bound; the
+/// window also froze between packets. Now the socket is drained by its own
+/// thread no matter what the UI is doing, every packet is still decoded
+/// (P-frames depend on their predecessors, and config packets are merged
+/// into the next key frame exactly as before), but conversion and
+/// presentation only ever see the newest frame: intermediate frames are
+/// overwritten in the slots and counted as dropped, never queued.
 fn read_video(
+    video: TcpStream,
+    duration: Option<u64>,
+    window: Option<&mut Window>,
+    decoder: Option<Decoder>,
+    dump_frame: Option<PathBuf>,
+) -> Result<()> {
+    let decoded_slot = Arc::new(LatestSlot::<ffi::DecodedFrame>::new());
+    let bgra_slot = Arc::new(LatestSlot::<BgraFrame>::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let target_width = Arc::new(AtomicU32::new(0));
+    let target_height = Arc::new(AtomicU32::new(0));
+    if let Some(window) = window.as_deref() {
+        let (width, height) = window.client_size();
+        target_width.store(width, Ordering::Relaxed);
+        target_height.store(height, Ordering::Relaxed);
+    }
+
+    // Buffer recycling: consumed decoded frames go back to the decoder,
+    // presented BGRA buffers go back to the converter. Bounded and
+    // non-blocking; a full channel just means the buffer is dropped.
+    let (recycle_frame_tx, recycle_frame_rx) = mpsc::sync_channel::<ffi::DecodedFrame>(2);
+    let (recycle_bgra_tx, recycle_bgra_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+
+    // Lets the UI thread unblock the reader thread's socket read on exit.
+    let shutdown_handle = video.try_clone().ok();
+    let publish_frames = window.is_some();
+
+    let decoder_thread = {
+        let decoded_slot = Arc::clone(&decoded_slot);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let result = decode_loop(
+                video,
+                duration,
+                decoder,
+                dump_frame,
+                publish_frames,
+                &decoded_slot,
+                &stop,
+                &recycle_frame_rx,
+            );
+            decoded_slot.close();
+            result
+        })
+    };
+
+    let converter_thread = if window.is_some() {
+        let decoded_slot = Arc::clone(&decoded_slot);
+        let bgra_slot = Arc::clone(&bgra_slot);
+        let target_width = Arc::clone(&target_width);
+        let target_height = Arc::clone(&target_height);
+        Some(std::thread::spawn(move || {
+            let converted = convert_loop(
+                &decoded_slot,
+                &bgra_slot,
+                &target_width,
+                &target_height,
+                &recycle_frame_tx,
+                &recycle_bgra_rx,
+            );
+            bgra_slot.close();
+            converted
+        }))
+    } else {
+        None
+    };
+
+    if window.is_none() {
+        // Stats/dump only: no UI to serve, just run the reader to EOF or
+        // the requested duration.
+        let mut stats = match decoder_thread.join() {
+            Ok(result) => result?,
+            Err(_) => bail!("video thread panicked"),
+        };
+        stats.dropped_before_convert = decoded_slot.dropped();
+        print_video_stats(&stats);
+        return Ok(());
+    }
+
+    let mut presented = 0u64;
+    let mut window_closed = false;
+    if let Some(window) = window {
+        loop {
+            if !window.pump() {
+                println!("window closed");
+                window_closed = true;
+                break;
+            }
+            let (width, height) = window.client_size();
+            target_width.store(width, Ordering::Relaxed);
+            target_height.store(height, Ordering::Relaxed);
+
+            match bgra_slot.take_timeout(Duration::from_millis(8)) {
+                Some(frame) => {
+                    presented += 1;
+                    if let Some(previous) = window.present(frame.bgra, frame.width, frame.height) {
+                        let _ = recycle_bgra_tx.try_send(previous);
+                    }
+                }
+                None if bgra_slot.is_closed() => break,
+                None => {}
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    if let Some(handle) = shutdown_handle {
+        let _ = handle.shutdown(std::net::Shutdown::Both);
+    }
+    decoded_slot.close();
+
+    let converted = converter_thread.map(|thread| thread.join().unwrap_or(0));
+    let stats = match decoder_thread.join() {
+        Ok(result) => result,
+        Err(_) => bail!("video thread panicked"),
+    };
+
+    let mut stats = match stats {
+        Ok(stats) => stats,
+        // A read error caused by our own shutdown on window close is clean.
+        Err(err) if window_closed => {
+            eprintln!("video: {err:#}");
+            VideoStats::default()
+        }
+        Err(err) => return Err(err),
+    };
+    stats.presented_frames = presented;
+    stats.converted_frames = converted.unwrap_or(0);
+    stats.dropped_before_convert = decoded_slot.dropped();
+    stats.dropped_before_present = bgra_slot.dropped();
+    print_video_stats(&stats);
+    Ok(())
+}
+
+/// Socket + decode stage. Runs on its own thread; never waits on the UI.
+#[allow(clippy::too_many_arguments)]
+fn decode_loop(
     mut video: TcpStream,
     duration: Option<u64>,
-    mut window: Option<&mut Window>,
-    mut decoder: Option<&mut Decoder>,
-    dump_frame: Option<&Path>,
-) -> Result<()> {
+    mut decoder: Option<Decoder>,
+    dump_frame: Option<PathBuf>,
+    publish_frames: bool,
+    decoded_slot: &LatestSlot<ffi::DecodedFrame>,
+    stop: &AtomicBool,
+    recycle_rx: &mpsc::Receiver<ffi::DecodedFrame>,
+) -> Result<VideoStats> {
     let start = Instant::now();
     let mut packet = Vec::new();
     let mut stats = VideoStats::default();
@@ -177,18 +334,14 @@ fn read_video(
     let mut dumped_config = false;
     let mut dumped_key = false;
     let mut merger = packet_merger::PacketMerger::new();
-    let mut pending_frame: Option<ffi::DecodedFrame> = None;
+    let mut recycle: Vec<ffi::DecodedFrame> = Vec::new();
 
     loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if let Some(seconds) = duration {
             if start.elapsed() >= Duration::from_secs(seconds) {
-                break;
-            }
-        }
-
-        if let Some(window) = window.as_deref_mut() {
-            if !window.pump() {
-                println!("window closed");
                 break;
             }
         }
@@ -206,7 +359,11 @@ fn read_video(
             } => {
                 println!(
                     "session: {width}x{height}{}",
-                    if client_resized { " (client resized)" } else { "" }
+                    if client_resized {
+                        " (client resized)"
+                    } else {
+                        ""
+                    }
                 );
                 stats.width = width;
                 stats.height = height;
@@ -220,10 +377,14 @@ fn read_video(
                 if size > MAX_PACKET_SIZE {
                     bail!("refusing packet of {size} bytes (protocol corruption?)");
                 }
-                packet.resize(size as usize, 0);
-                video
-                    .read_exact(&mut packet)
+                packet.clear();
+                let read = Read::by_ref(&mut video)
+                    .take(u64::from(size))
+                    .read_to_end(&mut packet)
                     .context("truncated video packet")?;
+                if read != size as usize {
+                    bail!("truncated video packet ({read} of {size} bytes)");
+                }
 
                 stats.packets += 1;
                 stats.bytes += u64::from(size);
@@ -243,25 +404,33 @@ fn read_video(
                     }
                 }
 
-                let Some(decoder) = decoder.as_deref_mut() else {
+                let Some(decoder) = decoder.as_mut() else {
                     continue;
                 };
 
                 // Upstream merges the config packet into the next media packet
                 // for H.26x (app/src/demuxer.c); FFmpeg rejects a packet that
-                // carries SPS/PPS only.
+                // carries SPS/PPS only. Config packets are therefore never
+                // dropped by the latest-frame logic: they are not frames.
                 if config {
                     merger.push_config(&packet);
                     continue;
                 }
                 merger.merge_into(&mut packet);
 
-                match decoder.decode(&packet) {
+                while recycle.len() < 4 {
+                    match recycle_rx.try_recv() {
+                        Ok(frame) => recycle.push(frame),
+                        Err(_) => break,
+                    }
+                }
+
+                match decoder.decode_recycled(&packet, &mut recycle) {
                     Ok(frames) => {
                         for frame in frames {
                             stats.decoded_frames += 1;
 
-                            if let Some(path) = dump_frame {
+                            if let Some(path) = dump_frame.as_deref() {
                                 if stats.decoded_frames == 5 {
                                     let bgra = frame.to_bgra()?;
                                     bmp::write_bgra(
@@ -274,8 +443,16 @@ fn read_video(
                                 }
                             }
 
-                            if window.is_some() {
-                                pending_frame = Some(frame);
+                            if publish_frames {
+                                // Latest-frame only: an unconsumed older frame
+                                // is replaced here and its buffers recycled.
+                                if let Some(replaced) = decoded_slot.publish(frame) {
+                                    if recycle.len() < 4 {
+                                        recycle.push(replaced);
+                                    }
+                                }
+                            } else if recycle.len() < 4 {
+                                recycle.push(frame);
                             }
                         }
                     }
@@ -288,70 +465,87 @@ fn read_video(
                         stats.decode_errors += 1;
                     }
                 }
-
-                // Only paint once the socket has drained: when the device
-                // produces frames faster than we can convert and blit, older
-                // frames are dropped instead of queued, which keeps latency
-                // flat instead of letting it grow.
-                if let Some(frame) = pending_frame.take() {
-                    if has_buffered_data(&video) {
-                        stats.dropped_frames += 1;
-                    } else if let Some(window) = window.as_deref_mut() {
-                        let (client_width, client_height) = window.client_size();
-                        let (bgra, width, height) =
-                            if client_width > 0 && client_height > 0 {
-                                (
-                                    frame.to_bgra_scaled(
-                                        client_width as usize,
-                                        client_height as usize,
-                                    )?,
-                                    client_width,
-                                    client_height,
-                                )
-                            } else {
-                                (frame.to_bgra()?, frame.width as u32, frame.height as u32)
-                            };
-
-                        if !window.present(bgra, width, height) {
-                            println!("window closed");
-                            print_video_stats(&stats);
-                            return Ok(());
-                        }
-                    }
-                }
             }
         }
     }
 
-    print_video_stats(&stats);
-    Ok(())
+    Ok(stats)
 }
 
-/// Is there already another packet waiting in the socket buffer?
-///
-/// Used to decide whether the frame we just decoded is worth painting. The
-/// check must not block, so blocking mode is toggled around `peek`.
-fn has_buffered_data(stream: &TcpStream) -> bool {
-    if stream.set_nonblocking(true).is_err() {
-        return false;
+/// Scale + YUV->BGRA stage. Only ever converts the newest decoded frame.
+fn convert_loop(
+    decoded_slot: &LatestSlot<ffi::DecodedFrame>,
+    bgra_slot: &LatestSlot<BgraFrame>,
+    target_width: &AtomicU32,
+    target_height: &AtomicU32,
+    recycle_frame_tx: &mpsc::SyncSender<ffi::DecodedFrame>,
+    recycle_bgra_rx: &mpsc::Receiver<Vec<u8>>,
+) -> u64 {
+    let mut scratch = ffi::ConvertScratch::default();
+    let mut spare_bgra: Option<Vec<u8>> = None;
+    let mut converted = 0u64;
+    let mut errors = 0u64;
+
+    loop {
+        let Some(frame) = decoded_slot.take_timeout(Duration::from_millis(50)) else {
+            if decoded_slot.is_closed() {
+                break;
+            }
+            continue;
+        };
+
+        let (client_width, client_height) = (
+            target_width.load(Ordering::Relaxed),
+            target_height.load(Ordering::Relaxed),
+        );
+        let (width, height) = if client_width > 0 && client_height > 0 {
+            (client_width, client_height)
+        } else {
+            (frame.width as u32, frame.height as u32)
+        };
+
+        let mut bgra = spare_bgra
+            .take()
+            .or_else(|| recycle_bgra_rx.try_recv().ok())
+            .unwrap_or_default();
+        let result =
+            frame.to_bgra_scaled_into(width as usize, height as usize, &mut scratch, &mut bgra);
+        let _ = recycle_frame_tx.try_send(frame);
+
+        match result {
+            Ok(()) => {
+                converted += 1;
+                if let Some(replaced) = bgra_slot.publish(BgraFrame {
+                    bgra,
+                    width,
+                    height,
+                }) {
+                    spare_bgra = Some(replaced.bgra);
+                }
+            }
+            Err(err) => {
+                if errors == 0 {
+                    eprintln!("convert: {err:#}");
+                }
+                errors += 1;
+                spare_bgra = Some(bgra);
+            }
+        }
     }
 
-    let mut byte = [0u8; 1];
-    let pending = matches!(stream.peek(&mut byte), Ok(read) if read > 0);
-
-    let _ = stream.set_nonblocking(false);
-    pending
+    converted
 }
 
-fn dump_packet(dir: &Path, name: &str, data: &[u8]) -> Result<()> {    std::fs::create_dir_all(dir)
-        .with_context(|| format!("could not create {}", dir.display()))?;
+fn dump_packet(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     let path = dir.join(name);
     std::fs::write(&path, data).with_context(|| format!("could not write {}", path.display()))?;
     println!("dumped {} ({} bytes)", path.display(), data.len());
     Ok(())
 }
 
-fn print_video_stats(stats: &VideoStats) {    println!(
+fn print_video_stats(stats: &VideoStats) {
+    println!(
         "video: {} packets, {:.2} MiB, {} key frames, {} config packets, {} frames decoded, {}x{}, last pts {}",
         stats.packets,
         stats.bytes as f64 / (1024.0 * 1024.0),
@@ -362,8 +556,14 @@ fn print_video_stats(stats: &VideoStats) {    println!(
         stats.height,
         stats.last_pts
     );
-    if stats.dropped_frames > 0 {
-        println!("frames dropped to keep latency down: {}", stats.dropped_frames);
+    if stats.converted_frames > 0 || stats.presented_frames > 0 {
+        println!(
+            "frames: {} converted, {} presented, {} dropped before convert, {} dropped before present (latest-frame only)",
+            stats.converted_frames,
+            stats.presented_frames,
+            stats.dropped_before_convert,
+            stats.dropped_before_present
+        );
     }
     if stats.decode_errors > 0 {
         println!("decode: {} packets failed", stats.decode_errors);
@@ -380,15 +580,22 @@ fn drain(mut stream: TcpStream, label: &'static str) -> Result<()> {
         if size > MAX_PACKET_SIZE {
             bail!("refusing {label} packet of {size} bytes");
         }
-        packet.resize(size as usize, 0);
-        stream
-            .read_exact(&mut packet)
+        packet.clear();
+        let read = Read::by_ref(&mut stream)
+            .take(u64::from(size))
+            .read_to_end(&mut packet)
             .with_context(|| format!("truncated {label} packet"))?;
+        if read != size as usize {
+            bail!("truncated {label} packet ({read} of {size} bytes)");
+        }
         packets += 1;
         bytes += u64::from(size);
     }
 
-    println!("{label}: {packets} packets, {:.2} MiB", bytes as f64 / (1024.0 * 1024.0));
+    println!(
+        "{label}: {packets} packets, {:.2} MiB",
+        bytes as f64 / (1024.0 * 1024.0)
+    );
     Ok(())
 }
 
@@ -399,7 +606,10 @@ struct VideoStats {
     key_frames: u64,
     config_packets: u64,
     decoded_frames: u64,
-    dropped_frames: u64,
+    converted_frames: u64,
+    presented_frames: u64,
+    dropped_before_convert: u64,
+    dropped_before_present: u64,
     decode_errors: u64,
     width: u32,
     height: u32,
@@ -418,6 +628,18 @@ fn free_port() -> Result<u16> {
 /// The adb tunnel accepts the TCP connection before the device-side server is
 /// listening, so a successful `connect()` is not enough: the connection is
 /// closed immediately. scrcpy retries on the dummy byte, and so do we.
+/// Disable Nagle on a tunnel socket.
+///
+/// These sockets are loopback ends of the adb forward; Nagle mostly matters
+/// for the small control messages we will send, but there is no reason to let
+/// it delay anything on a mirroring path. (The device/adb side of the tunnel
+/// is outside our control.)
+fn configure_stream(stream: &TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        eprintln!("warning: could not set TCP_NODELAY: {err}");
+    }
+}
+
 fn connect_first(port: u16) -> Result<TcpStream> {
     const ATTEMPTS: u32 = 100;
     let mut last_error = None;
@@ -425,6 +647,7 @@ fn connect_first(port: u16) -> Result<TcpStream> {
     for attempt in 0..ATTEMPTS {
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(mut stream) => {
+                configure_stream(&stream);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 match protocol::read_dummy(&mut stream) {
                     Ok(()) => {
@@ -455,7 +678,10 @@ fn connect(port: u16) -> Result<TcpStream> {
 
     for attempt in 0..ATTEMPTS {
         match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                configure_stream(&stream);
+                return Ok(stream);
+            }
             Err(err) => {
                 last_error = Some(err);
                 if attempt + 1 < ATTEMPTS {

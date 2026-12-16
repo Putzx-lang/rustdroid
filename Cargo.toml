@@ -12,3 +12,9 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libloading = "0.8.9"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+
+# Mirroring is a per-frame CPU path (decode glue, scale, YUV->BGRA) on
+# possibly weak hardware; favour runtime speed over build time.
+[profile.release]
+lto = "fat"
+codegen-units = 1

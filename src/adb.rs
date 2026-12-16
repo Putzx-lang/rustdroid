@@ -32,9 +32,7 @@ impl Adb {
             return Ok(Self { exe: found });
         }
 
-        bail!(
-            "adb not found. Install Android platform-tools or pass --adb <path>"
-        )
+        bail!("adb not found. Install Android platform-tools or pass --adb <path>")
     }
 
     pub fn exe(&self) -> &Path {
@@ -82,13 +80,7 @@ impl Adb {
     }
 
     pub fn push(&self, serial: &str, local: &Path, remote: &str) -> Result<()> {
-        let output = self.run(&[
-            "-s",
-            serial,
-            "push",
-            &local.to_string_lossy(),
-            remote,
-        ])?;
+        let output = self.run(&["-s", serial, "push", &local.to_string_lossy(), remote])?;
         if !output.status.success() {
             bail!(
                 "adb push failed: {}",

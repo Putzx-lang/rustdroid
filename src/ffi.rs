@@ -1,4 +1,4 @@
-﻿//! Minimal runtime binding to the FFmpeg DLLs shipped with the scrcpy bundle.
+//! Minimal runtime binding to the FFmpeg DLLs shipped with the scrcpy bundle.
 //!
 //! Only the decoder path is bound. Libraries are loaded at runtime with
 //! `libloading`, so no import library or header is required.
@@ -58,7 +58,11 @@ type PacketAlloc = unsafe extern "C" fn() -> *mut c_void;
 type PacketFree = unsafe extern "C" fn(*mut *mut c_void);
 type NewPacket = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type StrError = unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int;
+/// `av_opt_set` from libavutil: set an AVCodecContext option by name, so
+/// low-delay flags can be applied without knowing the struct layout.
+type OptSet = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
 
+#[derive(Default)]
 pub struct DecodedFrame {
     pub width: usize,
     pub height: usize,
@@ -67,8 +71,27 @@ pub struct DecodedFrame {
     pub linesizes: Vec<usize>,
 }
 
+/// Reusable scratch buffers for scale + convert, owned by the converter
+/// thread so the steady-state frame path allocates nothing.
+#[derive(Default)]
+pub struct ConvertScratch {
+    luma: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    split_u: Vec<u8>,
+    split_v: Vec<u8>,
+    columns: Vec<(usize, usize)>,
+}
+
 impl DecodedFrame {
     pub fn to_bgra(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.to_bgra_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Convert into a caller-owned buffer (see `yuv::resize_uninit`).
+    pub fn to_bgra_into(&self, out: &mut Vec<u8>) -> Result<()> {
         let width = self.width;
         let height = self.height;
         match self.format {
@@ -76,24 +99,43 @@ impl DecodedFrame {
                 if self.planes.len() < 3 {
                     bail!("luma/chroma planes missing");
                 }
-                Ok(yuv::yuv420p_to_bgra(
+                yuv::yuv420p_to_bgra_into(
                     width,
                     height,
-                    Plane { data: &self.planes[0], stride: self.linesizes[0] },
-                    Plane { data: &self.planes[1], stride: self.linesizes[1] },
-                    Plane { data: &self.planes[2], stride: self.linesizes[2] },
-                ))
+                    Plane {
+                        data: &self.planes[0],
+                        stride: self.linesizes[0],
+                    },
+                    Plane {
+                        data: &self.planes[1],
+                        stride: self.linesizes[1],
+                    },
+                    Plane {
+                        data: &self.planes[2],
+                        stride: self.linesizes[2],
+                    },
+                    out,
+                );
+                Ok(())
             }
             AV_PIX_FMT_NV12 => {
                 if self.planes.len() < 2 {
                     bail!("NV12 planes missing");
                 }
-                Ok(yuv::nv12_to_bgra(
+                yuv::nv12_to_bgra_into(
                     width,
                     height,
-                    Plane { data: &self.planes[0], stride: self.linesizes[0] },
-                    Plane { data: &self.planes[1], stride: self.linesizes[1] },
-                ))
+                    Plane {
+                        data: &self.planes[0],
+                        stride: self.linesizes[0],
+                    },
+                    Plane {
+                        data: &self.planes[1],
+                        stride: self.linesizes[1],
+                    },
+                    out,
+                );
+                Ok(())
             }
             other => bail!("unsupported decoded pixel format {other}"),
         }
@@ -104,9 +146,27 @@ impl DecodedFrame {
     /// Conversion is the expensive part (~19 ms for 1080x2400), so doing it at
     /// the destination size instead of the source size is what makes 60 fps
     /// possible.
+    #[allow(dead_code)] // used by tests/benches
     pub fn to_bgra_scaled(&self, dst_width: usize, dst_height: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut scratch = ConvertScratch::default();
+        self.to_bgra_scaled_into(dst_width, dst_height, &mut scratch, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`to_bgra_scaled`](Self::to_bgra_scaled) reusing `scratch` and `out`.
+    pub fn to_bgra_scaled_into(
+        &self,
+        dst_width: usize,
+        dst_height: usize,
+        scratch: &mut ConvertScratch,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if dst_width == self.width && dst_height == self.height {
-            return self.to_bgra();
+            return self.to_bgra_into(out);
+        }
+        if self.planes.is_empty() {
+            bail!("luma plane missing");
         }
 
         let chroma_width = self.width.div_ceil(2);
@@ -114,37 +174,53 @@ impl DecodedFrame {
         let dst_chroma_width = dst_width.div_ceil(2);
         let dst_chroma_height = dst_height.div_ceil(2);
 
-        let luma = scale::scale_plane(
+        // Split the scratch borrow: scale_plane_into needs the output plane
+        // and the column table at the same time.
+        let ConvertScratch {
+            luma,
+            u,
+            v,
+            split_u,
+            split_v,
+            columns,
+        } = scratch;
+
+        scale::scale_plane_into(
             &self.planes[0],
             self.linesizes[0],
             self.width,
             self.height,
             dst_width,
             dst_height,
+            luma,
+            columns,
         )?;
 
-        let (u, v) = match self.format {
+        match self.format {
             AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => {
                 if self.planes.len() < 3 {
                     bail!("luma/chroma planes missing");
                 }
-                let u = scale::scale_plane(
+                scale::scale_plane_into(
                     &self.planes[1],
                     self.linesizes[1],
                     chroma_width,
                     chroma_height,
                     dst_chroma_width,
                     dst_chroma_height,
+                    u,
+                    columns,
                 )?;
-                let v = scale::scale_plane(
+                scale::scale_plane_into(
                     &self.planes[2],
                     self.linesizes[2],
                     chroma_width,
                     chroma_height,
                     dst_chroma_width,
                     dst_chroma_height,
+                    v,
+                    columns,
                 )?;
-                (u, v)
             }
             AV_PIX_FMT_NV12 => {
                 if self.planes.len() < 2 {
@@ -153,45 +229,60 @@ impl DecodedFrame {
 
                 // Interleaved UV: split first so the box filter never averages
                 // a U sample with a V sample.
-                let mut u_plane = Vec::with_capacity(chroma_width * chroma_height);
-                let mut v_plane = Vec::with_capacity(chroma_width * chroma_height);
+                yuv::resize_uninit(split_u, chroma_width * chroma_height);
+                yuv::resize_uninit(split_v, chroma_width * chroma_height);
                 for row in 0..chroma_height {
                     let start = row * self.linesizes[1];
                     let end = start + chroma_width * 2;
-                    for pair in self.planes[1][start..end].chunks_exact(2) {
-                        u_plane.push(pair[0]);
-                        v_plane.push(pair[1]);
+                    let dst = row * chroma_width;
+                    for (index, pair) in self.planes[1][start..end].chunks_exact(2).enumerate() {
+                        split_u[dst + index] = pair[0];
+                        split_v[dst + index] = pair[1];
                     }
                 }
 
-                let u = scale::scale_plane(
-                    &u_plane,
+                scale::scale_plane_into(
+                    split_u,
                     chroma_width,
                     chroma_width,
                     chroma_height,
                     dst_chroma_width,
                     dst_chroma_height,
+                    u,
+                    columns,
                 )?;
-                let v = scale::scale_plane(
-                    &v_plane,
+                scale::scale_plane_into(
+                    split_v,
                     chroma_width,
                     chroma_width,
                     chroma_height,
                     dst_chroma_width,
                     dst_chroma_height,
+                    v,
+                    columns,
                 )?;
-                (u, v)
             }
             other => bail!("unsupported decoded pixel format {other}"),
-        };
+        }
 
-        Ok(yuv::yuv420p_to_bgra(
+        yuv::yuv420p_to_bgra_into(
             dst_width,
             dst_height,
-            Plane { data: &luma, stride: dst_width },
-            Plane { data: &u, stride: dst_chroma_width },
-            Plane { data: &v, stride: dst_chroma_width },
-        ))
+            Plane {
+                data: luma,
+                stride: dst_width,
+            },
+            Plane {
+                data: u,
+                stride: dst_chroma_width,
+            },
+            Plane {
+                data: v,
+                stride: dst_chroma_width,
+            },
+            out,
+        );
+        Ok(())
     }
 }
 
@@ -206,6 +297,7 @@ struct Functions {
     packet_free: PacketFree,
     new_packet: NewPacket,
     strerror: StrError,
+    opt_set: Option<OptSet>,
 }
 
 pub struct Decoder {
@@ -215,6 +307,11 @@ pub struct Decoder {
     frame: *mut c_void,
     functions: Functions,
 }
+
+// SAFETY: a Decoder is only ever used from the single decode thread that
+// owns it; it is never shared (`Sync` is deliberately not implemented), so
+// moving it to that thread cannot race FFmpeg state.
+unsafe impl Send for Decoder {}
 
 impl Decoder {
     pub fn new() -> Result<Self> {
@@ -265,6 +362,8 @@ impl Decoder {
                 strerror: *avutil
                     .get(b"av_strerror\0")
                     .context("av_strerror missing")?,
+                // Optional: older/other FFmpeg builds still decode without it.
+                opt_set: avutil.get(b"av_opt_set\0").ok().map(|symbol| *symbol),
             };
 
             let codec = find_decoder(AV_CODEC_ID_H264);
@@ -285,6 +384,8 @@ impl Decoder {
                 functions,
             };
 
+            decoder.apply_low_delay_options();
+
             let status = open2(decoder.ctx, codec, std::ptr::null_mut());
             if status < 0 {
                 bail!("avcodec_open2 failed: {}", decoder.error_text(status));
@@ -296,6 +397,38 @@ impl Decoder {
             }
 
             Ok(decoder)
+        }
+    }
+
+    /// Ask FFmpeg for the lowest-latency decode it can do, the same way
+    /// upstream scrcpy does (`ctx->flags |= AV_CODEC_FLAG_LOW_DELAY` in
+    /// `decoder.c`), plus explicit single-threaded decode: frame threading
+    /// adds one frame of delay per thread, and slice threading is the only
+    /// parallelism compatible with low delay. Options are set by name via
+    /// `av_opt_set` because AVCodecContext is opaque here (no headers), and
+    /// failures are non-fatal: decoding still works, just possibly slower.
+    ///
+    /// Note the option is called `threads`, not `thread_count`.
+    fn apply_low_delay_options(&self) {
+        let Some(opt_set) = self.functions.opt_set else {
+            eprintln!("decode: av_opt_set unavailable, low-delay options not applied");
+            return;
+        };
+        let options: [(&std::ffi::CStr, &std::ffi::CStr); 3] = [
+            (c"flags", c"+low_delay"),
+            (c"threads", c"1"),
+            (c"thread_type", c"+slice-frame"),
+        ];
+        for (name, value) in options {
+            let status = unsafe { opt_set(self.ctx, name.as_ptr(), value.as_ptr(), 0) };
+            if status < 0 {
+                eprintln!(
+                    "decode: could not set {}={} ({})",
+                    name.to_string_lossy(),
+                    value.to_string_lossy(),
+                    self.error_text(status)
+                );
+            }
         }
     }
 
@@ -312,11 +445,23 @@ impl Decoder {
         }
     }
 
+    #[allow(dead_code)] // used by tests/benches
     pub fn decode(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>> {
+        self.decode_recycled(data, &mut Vec::new())
+    }
+
+    /// Decode one packet, reusing plane buffers from `recycle` (frames the
+    /// pipeline has finished with) instead of allocating fresh planes.
+    pub fn decode_recycled(
+        &mut self,
+        data: &[u8],
+        recycle: &mut Vec<DecodedFrame>,
+    ) -> Result<Vec<DecodedFrame>> {
         if data.is_empty() {
             return Ok(Vec::new());
         }
 
+        let mut frames = Vec::new();
         unsafe {
             let mut packet = (self.functions.packet_alloc)();
             if packet.is_null() {
@@ -333,31 +478,49 @@ impl Decoder {
             let prefix = packet as *mut AvPacketPrefix;
             std::ptr::copy_nonoverlapping(data.as_ptr(), (*prefix).data, data.len());
 
-            let status = (self.functions.send_packet)(self.ctx, packet);
+            let mut status = (self.functions.send_packet)(self.ctx, packet);
+            if status == AVERROR_EAGAIN {
+                // The decoder wants output drained before it accepts more
+                // input. The packet is untouched on EAGAIN, so drain and
+                // resend it. The old code dropped it here, which corrupts
+                // the P-frame chain until the next key frame.
+                self.receive_frames(recycle, &mut frames)?;
+                status = (self.functions.send_packet)(self.ctx, packet);
+            }
             (self.functions.packet_free)(&mut packet);
-            if status < 0 && status != AVERROR_EAGAIN {
+            if status < 0 {
                 bail!("avcodec_send_packet failed: {}", self.error_text(status));
             }
         }
 
-        let mut frames = Vec::new();
-        loop {
-            let status = unsafe { (self.functions.receive_frame)(self.ctx, self.frame) };
-            if status < 0 {
-                break;
-            }
-            frames.push(unsafe { self.copy_frame() }?);
-        }
+        self.receive_frames(recycle, &mut frames)?;
         Ok(frames)
     }
 
-    unsafe fn copy_frame(&self) -> Result<DecodedFrame> {
+    fn receive_frames(
+        &mut self,
+        recycle: &mut Vec<DecodedFrame>,
+        frames: &mut Vec<DecodedFrame>,
+    ) -> Result<()> {
+        loop {
+            let status = unsafe { (self.functions.receive_frame)(self.ctx, self.frame) };
+            if status < 0 {
+                // EAGAIN (needs more input) or EOF: nothing more to drain.
+                break;
+            }
+            frames.push(unsafe { self.copy_frame(recycle) }?);
+        }
+        Ok(())
+    }
+
+    unsafe fn copy_frame(&self, recycle: &mut Vec<DecodedFrame>) -> Result<DecodedFrame> {
         let prefix = self.frame as *const AvFramePrefix;
         let width = unsafe { (*prefix).width };
         let height = unsafe { (*prefix).height };
         if width <= 0 || height <= 0 {
             bail!("decoder produced an empty frame ({width}x{height})");
         }
+        let (width, height) = (width as usize, height as usize);
 
         let format = unsafe { (*prefix).format };
         let plane_count = match format {
@@ -366,36 +529,55 @@ impl Decoder {
             other => bail!("unsupported decoded pixel format {other}"),
         };
 
-        let mut planes = Vec::with_capacity(plane_count);
-        let mut linesizes = Vec::with_capacity(plane_count);
+        let mut frame = recycle.pop().unwrap_or_default();
+        frame.width = width;
+        frame.height = height;
+        frame.format = format;
+        frame.planes.resize_with(plane_count, Vec::new);
+        frame.linesizes.clear();
+
         for index in 0..plane_count {
             let stride = unsafe { (*prefix).linesize[index] };
             if stride <= 0 {
                 bail!("unexpected linesize {stride} on plane {index}");
             }
-            let rows = if index == 0 {
-                height as usize
+            let stride = stride as usize;
+            // Visible size of this plane. Only these bytes are copied: the
+            // old code copied stride*rows including FFmpeg's alignment
+            // padding, then carried that padding through scale/convert.
+            let (plane_width, rows) = if index == 0 {
+                (width, height)
+            } else if format == AV_PIX_FMT_NV12 {
+                (width.div_ceil(2) * 2, height.div_ceil(2))
             } else {
-                (height as usize).div_ceil(2)
+                (width.div_ceil(2), height.div_ceil(2))
             };
+            if stride < plane_width {
+                bail!("linesize {stride} smaller than plane width {plane_width}");
+            }
             let data = unsafe { (*prefix).data[index] };
             if data.is_null() {
                 bail!("plane {index} is null");
             }
-            let len = stride as usize * rows;
-            planes.push(unsafe { std::slice::from_raw_parts(data, len) }.to_vec());
-            linesizes.push(stride as usize);
+
+            let plane = &mut frame.planes[index];
+            yuv::resize_uninit(plane, plane_width * rows);
+            if stride == plane_width {
+                plane.copy_from_slice(unsafe {
+                    std::slice::from_raw_parts(data, plane_width * rows)
+                });
+            } else {
+                for row in 0..rows {
+                    let src =
+                        unsafe { std::slice::from_raw_parts(data.add(row * stride), plane_width) };
+                    plane[row * plane_width..(row + 1) * plane_width].copy_from_slice(src);
+                }
+            }
+            frame.linesizes.push(plane_width);
         }
 
         unsafe { (self.functions.frame_unref)(self.frame) };
-
-        Ok(DecodedFrame {
-            width: width as usize,
-            height: height as usize,
-            format,
-            planes,
-            linesizes,
-        })
+        Ok(frame)
     }
 }
 
@@ -461,8 +643,6 @@ fn locate_ffmpeg_dir() -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,21 +747,16 @@ mod benches {
         let start = Instant::now();
         let mut bgra = Vec::new();
         for _ in 0..iterations {
-            bgra = frame.to_bgra_scaled(272, 601).expect("scaled conversion failed");
+            bgra = frame
+                .to_bgra_scaled(272, 601)
+                .expect("scaled conversion failed");
         }
         let scaled = start.elapsed() / iterations;
 
         let start = Instant::now();
         for _ in 0..iterations {
-            let _ = crate::scale::scale_plane(
-                &bgra,
-                272 * 4,
-                272,
-                601,
-                272,
-                601,
-            )
-            .expect("scale failed");
+            let _ = crate::scale::scale_plane(&bgra, 272 * 4, 272, 601, 272, 601)
+                .expect("scale failed");
         }
         let noop_scale = start.elapsed() / iterations;
 
