@@ -24,7 +24,8 @@ Wajib, tidak boleh ditinggal:
 
 1. **LICENSE — Apache License 2.0**
    - File `LICENSE` di root repo, teks Apache-2.0 penuh.
-   - Pemegang hak cipta: **username GitHub pemilik proyek** (diisi setelah `gh auth login`).
+   - Pemegang hak cipta: **Putzx-lang** (username GitHub).
+   - `LICENSE` berisi teks Apache-2.0 kanonik (verbatim dari apache.org); baris hak cipta ada di `NOTICE`.
    - Semua file sumber membawa header/atribusi yang sesuai bila memuat kode pihak ketiga.
 
 2. **NOTICE — wajib ada**
@@ -42,16 +43,35 @@ Izin diberikan pemilik proyek (2026-12-16) untuk:
 - Mempublikasikan proyek (public).
 - Membuat **release** (tag + binary artifact).
 
-Prasyarat yang belum siap:
+Prasyarat yang sudah siap:
 
-- `gh` CLI **belum terpasang** di mesin ini → perlu install + `gh auth login`, atau gunakan PAT + GitHub API.
-- Username/akun GitHub pemilik proyek belum dicatat.
-- Repo Git lokal belum diinisialisasi (menunggu approval desain).
+- `gh` CLI v2.107.0 terpasang di `%LOCALAPPDATA%\Programs\gh\bin` (sudah masuk PATH user).
+- Login GitHub aktif sebagai **Putzx-lang** (token di keyring, scope: `gist`, `read:org`, `repo`).
+- Git identity: `Putzx-lang <riski5525368@gmail.com>`.
+
+Status repo (2026-12-16):
+
+- Repo lokal: `D:\rust-scrcpy`, branch `main`, root commit `202a167`.
+- Repo GitHub: https://github.com/Putzx-lang/rustdroid — **PRIVATE**.
+- Isi commit pertama: `LICENSE`, `NOTICE`, `README.md`, `.gitignore`, `assets/logo.svg`, `docs/project-charter.md`.
+- `.opencode/` dan `.AssetSementara/` di-gitignore.
+
+Urutan publish: repo **private dulu** → release pertama → baru dijadikan **public**.
+
+Catatan: token belum punya scope `workflow`. Perlu `gh auth refresh -s workflow` kalau nanti memakai GitHub Actions.
 
 ## Ketersediaan nama
 
-- `rustdroid` di **crates.io**: tersedia (belum dipakai).
-- GitHub: belum diverifikasi (rate limit API tanpa autentikasi). Cek ulang setelah `gh auth login`.
+- `rustdroid` di **crates.io**: tersedia (belum dipakai). Belum diklaim.
+- GitHub: `Putzx-lang/rustdroid` kini dipakai proyek ini (private).
+
+## Langkah berikutnya
+
+1. Selesaikan keputusan lingkup: viewer layar saja vs mirror + kontrol + audio.
+2. Clone source scrcpy `v5.0.1` ke `D:\references\scrcpy` (di luar folder proyek).
+3. Salin `scrcpy-server`, `adb.exe` dari zip v5.0.1 ke `D:\rust-scrcpy\vendor\`.
+4. Tulis design doc (`docs/superpowers/specs/`) lalu rencana implementasi.
+5. Scaffold crate Rust, release pertama, lalu ubah repo jadi public.
 
 ## Batasan
 
