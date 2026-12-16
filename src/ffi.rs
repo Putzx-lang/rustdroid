@@ -1,4 +1,4 @@
-//! Minimal runtime binding to the FFmpeg DLLs shipped with the scrcpy bundle.
+﻿//! Minimal runtime binding to the FFmpeg DLLs shipped with the scrcpy bundle.
 //!
 //! Only the decoder path is bound. Libraries are loaded at runtime with
 //! `libloading`, so no import library or header is required.
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use libloading::Library;
 
+use crate::scale;
 use crate::yuv::{self, Plane};
 
 const AV_CODEC_ID_H264: c_int = 27;
@@ -20,7 +21,7 @@ const AV_PIX_FMT_YUV420P: c_int = 0;
 const AV_PIX_FMT_YUVJ420P: c_int = 12;
 const AV_PIX_FMT_NV12: c_int = 23;
 
-/// Leading fields of `AVFrame`, stable across FFmpeg 4–8.
+/// Leading fields of `AVFrame`, stable across FFmpeg 4â€“8.
 #[repr(C)]
 struct AvFramePrefix {
     data: [*mut u8; 8],
@@ -96,6 +97,101 @@ impl DecodedFrame {
             }
             other => bail!("unsupported decoded pixel format {other}"),
         }
+    }
+
+    /// Scale to the window size in YUV space, then convert.
+    ///
+    /// Conversion is the expensive part (~19 ms for 1080x2400), so doing it at
+    /// the destination size instead of the source size is what makes 60 fps
+    /// possible.
+    pub fn to_bgra_scaled(&self, dst_width: usize, dst_height: usize) -> Result<Vec<u8>> {
+        if dst_width == self.width && dst_height == self.height {
+            return self.to_bgra();
+        }
+
+        let chroma_width = self.width.div_ceil(2);
+        let chroma_height = self.height.div_ceil(2);
+        let dst_chroma_width = dst_width.div_ceil(2);
+        let dst_chroma_height = dst_height.div_ceil(2);
+
+        let luma = scale::scale_plane(
+            &self.planes[0],
+            self.linesizes[0],
+            self.width,
+            self.height,
+            dst_width,
+            dst_height,
+        )?;
+
+        let (u, v) = match self.format {
+            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => {
+                if self.planes.len() < 3 {
+                    bail!("luma/chroma planes missing");
+                }
+                let u = scale::scale_plane(
+                    &self.planes[1],
+                    self.linesizes[1],
+                    chroma_width,
+                    chroma_height,
+                    dst_chroma_width,
+                    dst_chroma_height,
+                )?;
+                let v = scale::scale_plane(
+                    &self.planes[2],
+                    self.linesizes[2],
+                    chroma_width,
+                    chroma_height,
+                    dst_chroma_width,
+                    dst_chroma_height,
+                )?;
+                (u, v)
+            }
+            AV_PIX_FMT_NV12 => {
+                if self.planes.len() < 2 {
+                    bail!("NV12 planes missing");
+                }
+
+                // Interleaved UV: split first so the box filter never averages
+                // a U sample with a V sample.
+                let mut u_plane = Vec::with_capacity(chroma_width * chroma_height);
+                let mut v_plane = Vec::with_capacity(chroma_width * chroma_height);
+                for row in 0..chroma_height {
+                    let start = row * self.linesizes[1];
+                    let end = start + chroma_width * 2;
+                    for pair in self.planes[1][start..end].chunks_exact(2) {
+                        u_plane.push(pair[0]);
+                        v_plane.push(pair[1]);
+                    }
+                }
+
+                let u = scale::scale_plane(
+                    &u_plane,
+                    chroma_width,
+                    chroma_width,
+                    chroma_height,
+                    dst_chroma_width,
+                    dst_chroma_height,
+                )?;
+                let v = scale::scale_plane(
+                    &v_plane,
+                    chroma_width,
+                    chroma_width,
+                    chroma_height,
+                    dst_chroma_width,
+                    dst_chroma_height,
+                )?;
+                (u, v)
+            }
+            other => bail!("unsupported decoded pixel format {other}"),
+        };
+
+        Ok(yuv::yuv420p_to_bgra(
+            dst_width,
+            dst_height,
+            Plane { data: &luma, stride: dst_width },
+            Plane { data: &u, stride: dst_chroma_width },
+            Plane { data: &v, stride: dst_chroma_width },
+        ))
     }
 }
 
@@ -365,14 +461,21 @@ fn locate_ffmpeg_dir() -> Result<PathBuf> {
 }
 
 #[cfg(test)]
+
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dlls_available() -> bool {
+        locate_ffmpeg_dir().is_ok()
+    }
 
     /// Loads the bundled DLLs and opens the H.264 decoder. Skipped when the
     /// DLLs are not present (for example on a fresh checkout).
     #[test]
     fn loads_bundled_decoder() {
-        if locate_ffmpeg_dir().is_err() {
+        if !dlls_available() {
             eprintln!("skipping: FFmpeg DLLs not found");
             return;
         }
@@ -386,12 +489,111 @@ mod tests {
     /// no frame, but it must not crash.
     #[test]
     fn rejects_garbage_without_crashing() {
-        if locate_ffmpeg_dir().is_err() {
+        if !dlls_available() {
             eprintln!("skipping: FFmpeg DLLs not found");
             return;
         }
 
         let mut decoder = Decoder::new().expect("decoder should open");
         let _ = decoder.decode(&[0xff, 0xff, 0xff, 0xff]);
+    }
+
+    /// A merged config + key frame (as produced by `PacketMerger`) must decode
+    /// into a full-resolution picture.
+    #[test]
+    fn decodes_real_key_frame() {
+        if !dlls_available() {
+            eprintln!("skipping: FFmpeg DLLs not found");
+            return;
+        }
+
+        let mut decoder = Decoder::new().expect("decoder should open");
+        let config = include_bytes!("../tests/fixtures/h264-config.bin");
+        let key = include_bytes!("../tests/fixtures/h264-key.bin");
+
+        // The captured key frame references SPS/PPS 0, which only exist in the
+        // config packet: this is exactly why the merger exists.
+        let mut payload = config.to_vec();
+        payload.extend_from_slice(key);
+
+        let frames = decoder.decode(&payload).expect("merged packet rejected");
+        let frame = frames.first().expect("key frame produced no picture");
+        assert_eq!((frame.width, frame.height), (1080, 2400));
+        assert!(frame.format == AV_PIX_FMT_YUV420P || frame.format == AV_PIX_FMT_YUVJ420P);
+
+        let bgra = frame.to_bgra().expect("conversion failed");
+        assert_eq!(bgra.len(), 1080 * 2400 * 4);
+        assert!(bgra.chunks_exact(4).any(|pixel| pixel[3] == 255));
+    }
+
+    /// A key frame without its parameter sets must be rejected, not crash.
+    #[test]
+    fn rejects_key_frame_without_parameter_sets() {
+        if !dlls_available() {
+            eprintln!("skipping: FFmpeg DLLs not found");
+            return;
+        }
+
+        let mut decoder = Decoder::new().expect("decoder should open");
+        let key = include_bytes!("../tests/fixtures/h264-key.bin");
+        assert!(decoder.decode(key).is_err());
+    }
+}
+
+#[cfg(test)]
+mod benches {
+    use super::*;
+    use std::time::Instant;
+
+    /// Not a correctness test: prints per-stage cost for a 1080x2400 frame.
+    /// Run with `cargo test --release frame_pipeline -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing measurement"]
+    fn frame_pipeline() {
+        if locate_ffmpeg_dir().is_err() {
+            eprintln!("skipping: FFmpeg DLLs not found");
+            return;
+        }
+
+        let mut decoder = Decoder::new().expect("decoder should open");
+        let mut payload = include_bytes!("../tests/fixtures/h264-config.bin").to_vec();
+        payload.extend_from_slice(include_bytes!("../tests/fixtures/h264-key.bin"));
+
+        let frames = decoder.decode(&payload).expect("decode failed");
+        let frame = frames.first().expect("no frame");
+
+        let iterations = 30;
+
+        let start = Instant::now();
+        let mut bgra = Vec::new();
+        for _ in 0..iterations {
+            bgra = frame.to_bgra_scaled(272, 601).expect("scaled conversion failed");
+        }
+        let scaled = start.elapsed() / iterations;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = crate::scale::scale_plane(
+                &bgra,
+                272 * 4,
+                272,
+                601,
+                272,
+                601,
+            )
+            .expect("scale failed");
+        }
+        let noop_scale = start.elapsed() / iterations;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = decoder.decode(&payload).expect("decode failed");
+        }
+        let decode = start.elapsed() / iterations;
+
+        println!("decode        : {:?}", decode);
+        println!("convert+scale : {:?}", scaled);
+        println!("total         : {:?}", decode + scaled);
+        let _ = noop_scale;
     }
 }

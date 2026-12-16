@@ -1,14 +1,17 @@
 mod adb;
+mod bmp;
 mod cli;
 mod ffi;
+mod packet_merger;
 mod protocol;
+mod scale;
 mod server;
 mod win32;
 mod yuv;
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -135,7 +138,9 @@ fn run(args: Args) -> Result<()> {
         Some(Window::new("rustdroid", 432, 960)?)
     };
 
-    let mut decoder = match (window.is_some(), video_codec) {
+    let dump_frame = std::env::var_os("RUSTDROID_DUMP_FRAME").map(PathBuf::from);
+
+    let mut decoder = match (window.is_some() || dump_frame.is_some(), video_codec) {
         (true, Codec::H264) => {
             Some(Decoder::new().context("could not start the H.264 decoder")?)
         }
@@ -149,7 +154,13 @@ fn run(args: Args) -> Result<()> {
         (false, _) => None,
     };
 
-    read_video(video, args.duration, window.as_mut(), decoder.as_mut())
+    read_video(
+        video,
+        args.duration,
+        window.as_mut(),
+        decoder.as_mut(),
+        dump_frame.as_deref(),
+    )
 }
 
 fn read_video(
@@ -157,10 +168,16 @@ fn read_video(
     duration: Option<u64>,
     mut window: Option<&mut Window>,
     mut decoder: Option<&mut Decoder>,
+    dump_frame: Option<&Path>,
 ) -> Result<()> {
     let start = Instant::now();
     let mut packet = Vec::new();
     let mut stats = VideoStats::default();
+    let dump_packets = std::env::var_os("RUSTDROID_DUMP_PACKETS").map(PathBuf::from);
+    let mut dumped_config = false;
+    let mut dumped_key = false;
+    let mut merger = packet_merger::PacketMerger::new();
+    let mut pending_frame: Option<ffi::DecodedFrame> = None;
 
     loop {
         if let Some(seconds) = duration {
@@ -216,28 +233,90 @@ fn read_video(
                     stats.last_pts = pts;
                 }
 
-                let (Some(decoder), Some(window)) = (decoder.as_deref_mut(), window.as_deref_mut())
-                else {
+                if let Some(dir) = dump_packets.as_deref() {
+                    if config && !dumped_config {
+                        dumped_config = true;
+                        dump_packet(dir, "config.bin", &packet)?;
+                    } else if key_frame && !dumped_key {
+                        dumped_key = true;
+                        dump_packet(dir, "key.bin", &packet)?;
+                    }
+                }
+
+                let Some(decoder) = decoder.as_deref_mut() else {
                     continue;
                 };
+
+                // Upstream merges the config packet into the next media packet
+                // for H.26x (app/src/demuxer.c); FFmpeg rejects a packet that
+                // carries SPS/PPS only.
+                if config {
+                    merger.push_config(&packet);
+                    continue;
+                }
+                merger.merge_into(&mut packet);
 
                 match decoder.decode(&packet) {
                     Ok(frames) => {
                         for frame in frames {
                             stats.decoded_frames += 1;
-                            let bgra = frame.to_bgra()?;
-                            if !window.present(bgra, frame.width as u32, frame.height as u32) {
-                                println!("window closed");
-                                print_video_stats(&stats);
-                                return Ok(());
+
+                            if let Some(path) = dump_frame {
+                                if stats.decoded_frames == 5 {
+                                    let bgra = frame.to_bgra()?;
+                                    bmp::write_bgra(
+                                        path,
+                                        frame.width as u32,
+                                        frame.height as u32,
+                                        &bgra,
+                                    )?;
+                                    println!("dumped frame to {}", path.display());
+                                }
+                            }
+
+                            if window.is_some() {
+                                pending_frame = Some(frame);
                             }
                         }
                     }
                     Err(err) => {
                         if stats.decode_errors == 0 {
-                            eprintln!("decode: {err:#}");
+                            eprintln!(
+                                "decode: {err:#} (config={config} key_frame={key_frame} size={size})"
+                            );
                         }
                         stats.decode_errors += 1;
+                    }
+                }
+
+                // Only paint once the socket has drained: when the device
+                // produces frames faster than we can convert and blit, older
+                // frames are dropped instead of queued, which keeps latency
+                // flat instead of letting it grow.
+                if let Some(frame) = pending_frame.take() {
+                    if has_buffered_data(&video) {
+                        stats.dropped_frames += 1;
+                    } else if let Some(window) = window.as_deref_mut() {
+                        let (client_width, client_height) = window.client_size();
+                        let (bgra, width, height) =
+                            if client_width > 0 && client_height > 0 {
+                                (
+                                    frame.to_bgra_scaled(
+                                        client_width as usize,
+                                        client_height as usize,
+                                    )?,
+                                    client_width,
+                                    client_height,
+                                )
+                            } else {
+                                (frame.to_bgra()?, frame.width as u32, frame.height as u32)
+                            };
+
+                        if !window.present(bgra, width, height) {
+                            println!("window closed");
+                            print_video_stats(&stats);
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -248,8 +327,31 @@ fn read_video(
     Ok(())
 }
 
-fn print_video_stats(stats: &VideoStats) {
-    println!(
+/// Is there already another packet waiting in the socket buffer?
+///
+/// Used to decide whether the frame we just decoded is worth painting. The
+/// check must not block, so blocking mode is toggled around `peek`.
+fn has_buffered_data(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+
+    let mut byte = [0u8; 1];
+    let pending = matches!(stream.peek(&mut byte), Ok(read) if read > 0);
+
+    let _ = stream.set_nonblocking(false);
+    pending
+}
+
+fn dump_packet(dir: &Path, name: &str, data: &[u8]) -> Result<()> {    std::fs::create_dir_all(dir)
+        .with_context(|| format!("could not create {}", dir.display()))?;
+    let path = dir.join(name);
+    std::fs::write(&path, data).with_context(|| format!("could not write {}", path.display()))?;
+    println!("dumped {} ({} bytes)", path.display(), data.len());
+    Ok(())
+}
+
+fn print_video_stats(stats: &VideoStats) {    println!(
         "video: {} packets, {:.2} MiB, {} key frames, {} config packets, {} frames decoded, {}x{}, last pts {}",
         stats.packets,
         stats.bytes as f64 / (1024.0 * 1024.0),
@@ -260,6 +362,9 @@ fn print_video_stats(stats: &VideoStats) {
         stats.height,
         stats.last_pts
     );
+    if stats.dropped_frames > 0 {
+        println!("frames dropped to keep latency down: {}", stats.dropped_frames);
+    }
     if stats.decode_errors > 0 {
         println!("decode: {} packets failed", stats.decode_errors);
     }
@@ -294,6 +399,7 @@ struct VideoStats {
     key_frames: u64,
     config_packets: u64,
     decoded_frames: u64,
+    dropped_frames: u64,
     decode_errors: u64,
     width: u32,
     height: u32,

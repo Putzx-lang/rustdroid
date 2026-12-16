@@ -13,13 +13,14 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, EndPaint, InvalidateRect,
-    PAINTSTRUCT, SRCCOPY, StretchDIBits,
+    BeginPaint, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, EndPaint,
+    InvalidateRect, PAINTSTRUCT, SRCCOPY, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, MSG, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WM_DESTROY,
-    WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 struct Frame {
@@ -34,14 +35,14 @@ static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
 
 pub struct Window {
     hwnd: HWND,
-    width: u32,
-    height: u32,
 }
 
 impl Window {
     pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
         let class_name = wide("RustdroidWindowClass");
         let title = wide(title);
+
+        let (x, y, window_width, window_height) = fit_to_work_area(width, height);
 
         unsafe {
             let class = WNDCLASSW {
@@ -66,10 +67,10 @@ impl Window {
                 class_name.as_ptr(),
                 title.as_ptr(),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                64,
-                64,
-                width as i32,
-                height as i32,
+                x,
+                y,
+                window_width,
+                window_height,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -82,12 +83,17 @@ impl Window {
 
             ShowWindow(hwnd, SW_SHOW);
 
-            Ok(Self {
-                hwnd,
-                width,
-                height,
-            })
+            Ok(Self { hwnd })
         }
+    }
+
+    /// Current size of the drawing area, which is what frames are scaled to.
+    pub fn client_size(&self) -> (u32, u32) {
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rect) };
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        (width, height)
     }
 
     /// Store a new frame and repaint. Returns `false` once the window closes.
@@ -100,9 +106,6 @@ impl Window {
                 height: height as i32,
             });
         }
-
-        self.width = width;
-        self.height = height;
 
         unsafe {
             InvalidateRect(self.hwnd, std::ptr::null(), 0);
@@ -195,6 +198,8 @@ unsafe fn paint(hwnd: HWND) {
             };
 
             unsafe {
+                SetStretchBltMode(hdc, COLORONCOLOR);
+                SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
                 StretchDIBits(
                     hdc,
                     0,
@@ -220,4 +225,58 @@ unsafe fn paint(hwnd: HWND) {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Usable desktop area, excluding the taskbar.
+fn work_area() -> RECT {
+    let mut area: RECT = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut area as *mut RECT as *mut c_void,
+            0,
+        )
+    };
+
+    if ok == 0 || area.right <= area.left || area.bottom <= area.top {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        }
+    } else {
+        area
+    }
+}
+
+/// Shrink the requested window so it fits on screen, then center it.
+///
+/// The requested size is the phone aspect ratio; on a 1366x768 laptop a
+/// 432x960 window would slide under the taskbar, so the client height is what
+/// gets clamped.
+fn fit_to_work_area(width: u32, height: u32) -> (i32, i32, i32, i32) {
+    let area = work_area();
+    let area_width = area.right - area.left;
+    let area_height = area.bottom - area.top;
+
+    // Leave room for the title bar, borders, and a small margin.
+    let available_width = area_width - 48;
+    let available_height = area_height - 88;
+
+    let mut window_width = width as i32;
+    let mut window_height = height as i32;
+
+    if window_width > available_width || window_height > available_height {
+        let scale = (available_width as f32 / window_width as f32)
+            .min(available_height as f32 / window_height as f32);
+        window_width = (window_width as f32 * scale).max(96.0) as i32;
+        window_height = (window_height as f32 * scale).max(96.0) as i32;
+    }
+
+    let x = area.left + (area_width - window_width) / 2;
+    let y = area.top + (area_height - window_height) / 2;
+
+    (x, y, window_width, window_height)
 }

@@ -1,8 +1,12 @@
 //! YUV to BGRA conversion.
 //!
-//! FFmpeg hands back planar YUV frames. The Win32 blitter wants 32-bit BGRA,
-//! and `swscale` is not shipped in the scrcpy bundle, so the conversion is
-//! done here with the BT.601 limited-range matrix.
+//! FFmpeg hands back planar YUV frames. Win32 wants 32-bit BGRA, and `swscale`
+//! is not shipped in the scrcpy bundle, so the conversion is done here with the
+//! BT.601 limited-range matrix.
+//!
+//! The loops walk two luma samples at a time so each chroma pair is fetched
+//! once. This path runs for every decoded frame, so it is written to stay
+//! branch-light and bounds-check-light.
 
 pub struct Plane<'a> {
     pub data: &'a [u8],
@@ -14,11 +18,10 @@ fn clamp(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+/// Convert one luma sample with an already-decoded chroma offset.
 #[inline]
-fn pixel(y: u8, u: u8, v: u8, out: &mut [u8]) {
+fn pixel(y: u8, d: i32, e: i32, out: &mut [u8]) {
     let c = i32::from(y) - 16;
-    let d = i32::from(u) - 128;
-    let e = i32::from(v) - 128;
 
     let r = (298 * c + 409 * e + 128) >> 8;
     let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
@@ -39,20 +42,30 @@ pub fn yuv420p_to_bgra(
     v: Plane<'_>,
 ) -> Vec<u8> {
     let mut out = vec![0u8; width * height * 4];
-    let chroma_width = width.div_ceil(2);
+    let pairs = width / 2;
 
     for row in 0..height {
-        let y_row = row * y.stride;
-        let chroma_row = (row / 2) * u.stride;
-        for col in 0..width {
-            let y_value = y.data[y_row + col];
-            let chroma_col = col / 2;
-            let u_value = u.data[chroma_row + chroma_col];
-            let v_value = v.data[chroma_row + chroma_col];
-            let offset = (row * width + col) * 4;
-            pixel(y_value, u_value, v_value, &mut out[offset..offset + 4]);
+        let y_row = &y.data[row * y.stride..row * y.stride + width];
+        let chroma_row = row / 2;
+        let u_row = &u.data[chroma_row * u.stride..];
+        let v_row = &v.data[chroma_row * v.stride..];
+        let out_row = &mut out[row * width * 4..(row + 1) * width * 4];
+
+        for index in 0..pairs {
+            let d = i32::from(u_row[index]) - 128;
+            let e = i32::from(v_row[index]) - 128;
+            let offset = index * 8;
+
+            pixel(y_row[index * 2], d, e, &mut out_row[offset..offset + 4]);
+            pixel(y_row[index * 2 + 1], d, e, &mut out_row[offset + 4..offset + 8]);
         }
-        debug_assert!(chroma_width <= u.stride);
+
+        if width % 2 == 1 {
+            let last = width - 1;
+            let d = i32::from(u_row[pairs]) - 128;
+            let e = i32::from(v_row[pairs]) - 128;
+            pixel(y_row[last], d, e, &mut out_row[last * 4..]);
+        }
     }
 
     out
@@ -61,17 +74,27 @@ pub fn yuv420p_to_bgra(
 /// Convert an NV12 frame (full-size Y plane + interleaved UV plane) to BGRA.
 pub fn nv12_to_bgra(width: usize, height: usize, y: Plane<'_>, uv: Plane<'_>) -> Vec<u8> {
     let mut out = vec![0u8; width * height * 4];
+    let pairs = width / 2;
 
     for row in 0..height {
-        let y_row = row * y.stride;
-        let uv_row = (row / 2) * uv.stride;
-        for col in 0..width {
-            let y_value = y.data[y_row + col];
-            let uv_col = (col / 2) * 2;
-            let u_value = uv.data[uv_row + uv_col];
-            let v_value = uv.data[uv_row + uv_col + 1];
-            let offset = (row * width + col) * 4;
-            pixel(y_value, u_value, v_value, &mut out[offset..offset + 4]);
+        let y_row = &y.data[row * y.stride..row * y.stride + width];
+        let uv_row = &uv.data[(row / 2) * uv.stride..];
+        let out_row = &mut out[row * width * 4..(row + 1) * width * 4];
+
+        for index in 0..pairs {
+            let d = i32::from(uv_row[index * 2]) - 128;
+            let e = i32::from(uv_row[index * 2 + 1]) - 128;
+            let offset = index * 8;
+
+            pixel(y_row[index * 2], d, e, &mut out_row[offset..offset + 4]);
+            pixel(y_row[index * 2 + 1], d, e, &mut out_row[offset + 4..offset + 8]);
+        }
+
+        if width % 2 == 1 {
+            let last = width - 1;
+            let d = i32::from(uv_row[pairs * 2]) - 128;
+            let e = i32::from(uv_row[pairs * 2 + 1]) - 128;
+            pixel(y_row[last], d, e, &mut out_row[last * 4..]);
         }
     }
 
@@ -155,5 +178,19 @@ mod tests {
         assert!(r > 200, "red channel {r}");
         assert!(g < 60, "green channel {g}");
         assert!(b < 60, "blue channel {b}");
+    }
+
+    #[test]
+    fn handles_odd_widths() {
+        // 3x2 frame: the last column shares the chroma sample of column 2.
+        let out = yuv420p_to_bgra(
+            3,
+            2,
+            Plane { data: &[16u8; 6], stride: 3 },
+            Plane { data: &[128, 128], stride: 2 },
+            Plane { data: &[128, 128], stride: 2 },
+        );
+        assert_eq!(out.len(), 3 * 2 * 4);
+        assert!(out.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 255]));
     }
 }
