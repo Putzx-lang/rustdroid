@@ -102,7 +102,6 @@ pub struct GpuRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain,
-    render_target: Option<ID3D11RenderTargetView>,
     vertex_shader: ID3D11VertexShader,
     ps_yuv420: ID3D11PixelShader,
     ps_yuvj420: ID3D11PixelShader,
@@ -157,11 +156,10 @@ impl GpuRenderer {
             .context("CreateSamplerState failed")?;
         let sampler = sampler.context("CreateSamplerState returned no sampler")?;
 
-        let mut renderer = Self {
+        let renderer = Self {
             device,
             context,
             swap_chain,
-            render_target: None,
             vertex_shader,
             ps_yuv420,
             ps_yuvj420,
@@ -172,11 +170,14 @@ impl GpuRenderer {
             client_height: height,
             vsync,
         };
-        renderer.create_render_target()?;
         Ok(renderer)
     }
 
-    fn create_render_target(&mut self) -> Result<()> {
+    /// Render target for the *current* back buffer. With the flip model
+    /// the back buffer rotates after every Present, so caching this view
+    /// across frames would render into a stale buffer; recreate it per
+    /// frame (cheap) and drop it before the next Present/resize.
+    fn current_render_target(&self) -> Result<ID3D11RenderTargetView> {
         let back_buffer: ID3D11Texture2D =
             unsafe { self.swap_chain.GetBuffer(0) }.context("swap chain GetBuffer failed")?;
         let mut rtv = None;
@@ -185,8 +186,7 @@ impl GpuRenderer {
                 .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
         }
         .context("CreateRenderTargetView failed")?;
-        self.render_target = Some(rtv.context("no render target view")?);
-        Ok(())
+        rtv.context("no render target view")
     }
 
     /// Resize the swap chain to the new client size. Cheap no-op when the
@@ -197,15 +197,16 @@ impl GpuRenderer {
         if width == self.client_width && height == self.client_height {
             return Ok(());
         }
-        self.render_target = None;
         unsafe {
+            // Nothing may reference the back buffers during ResizeBuffers.
+            self.context.OMSetRenderTargets(None, None);
             self.swap_chain
                 .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, Default::default())
         }
         .context("ResizeBuffers failed")?;
         self.client_width = width;
         self.client_height = height;
-        self.create_render_target()
+        Ok(())
     }
 
     fn ensure_planes(&mut self, frame: &DecodedFrame) -> Result<()> {
@@ -319,11 +320,7 @@ impl GpuRenderer {
     /// area); the rest of the window is cleared black.
     pub fn present(&mut self, frame: &DecodedFrame, rect: Rect) -> Result<()> {
         self.upload(frame)?;
-        let render_target = self
-            .render_target
-            .as_ref()
-            .context("render target missing")?
-            .clone();
+        let render_target = self.current_render_target()?;
         let planes = self.planes.as_ref().expect("planes ensured");
 
         unsafe {
@@ -367,6 +364,8 @@ impl GpuRenderer {
             self.context.PSSetShaderResources(0, Some(&empty));
         }
 
+        unsafe { self.context.OMSetRenderTargets(None, None) };
+        drop(render_target);
         let sync_interval = u32::from(self.vsync);
         let status = unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
         if status.is_err() {
