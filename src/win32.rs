@@ -1,14 +1,18 @@
-//! Minimal Win32 window that presents decoded BGRA frames with GDI.
+//! Win32 window: input events, clipboard, and the GDI fallback presenter.
 //!
-//! SDL3 is not required for milestone 2: one window plus `StretchDIBits` is
-//! enough to prove the decode path end to end. Input/gamepad support comes
-//! later, on top of this same surface.
+//! The primary renderer is Direct3D 11 (see `d3d11.rs`); this module owns
+//! the window itself, translates Win32 messages into `InputEvent`s for the
+//! control pipeline, and can still present BGRA frames with GDI when the
+//! GPU path is unavailable.
 
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
+
+use crate::geometry::Rect;
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -17,17 +21,138 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SetBrushOrgEx, SetDIBitsToDevice,
     SetStretchBltMode, StretchDIBits,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, MSG, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, FillRect, GetStockObject, ScreenToClient};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, IDC_ARROW, LoadCursorW, MSG,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SIZE,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+
+// Window messages and mouse-key flags (stable Win32 values).
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_CHAR: u32 = 0x0102;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_KILLFOCUS: u32 = 0x0008;
+const MK_LBUTTON: usize = 0x0001;
+const MK_RBUTTON: usize = 0x0002;
+const MK_MBUTTON: usize = 0x0010;
+const MK_XBUTTON1: usize = 0x0020;
+const MK_XBUTTON2: usize = 0x0040;
+const CF_UNICODETEXT: u32 = 13;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+/// One input event from the window, in client coordinates. `buttons` is a
+/// bitmask of currently-held mouse buttons (1=left, 2=right, 4=middle,
+/// 8=X1, 16=X2) *after* the event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputEvent {
+    MouseMove {
+        x: i32,
+        y: i32,
+        buttons: u32,
+    },
+    MouseButton {
+        button: MouseButton,
+        down: bool,
+        x: i32,
+        y: i32,
+        buttons: u32,
+    },
+    Wheel {
+        x: i32,
+        y: i32,
+        delta_x: i32,
+        delta_y: i32,
+        buttons: u32,
+    },
+    Key {
+        vk: u16,
+        down: bool,
+        repeat: u16,
+        extended: bool,
+    },
+    Char(char),
+    FocusLost,
+}
+
+static EVENTS: Mutex<VecDeque<InputEvent>> = Mutex::new(VecDeque::new());
+
+fn push_event(event: InputEvent) {
+    let mut queue = EVENTS.lock().unwrap_or_else(|p| p.into_inner());
+    // A flooded queue means the UI loop is stuck; drop mouse moves first,
+    // they are the only events whose loss is harmless.
+    if queue.len() >= 1024 {
+        if matches!(event, InputEvent::MouseMove { .. }) {
+            return;
+        }
+        if let Some(pos) = queue
+            .iter()
+            .position(|e| matches!(e, InputEvent::MouseMove { .. }))
+        {
+            queue.remove(pos);
+        }
+    }
+    queue.push_back(event);
+}
+
+fn buttons_from_wparam(wparam: WPARAM) -> u32 {
+    let mut buttons = 0;
+    if wparam & MK_LBUTTON != 0 {
+        buttons |= 1;
+    }
+    if wparam & MK_RBUTTON != 0 {
+        buttons |= 2;
+    }
+    if wparam & MK_MBUTTON != 0 {
+        buttons |= 4;
+    }
+    if wparam & MK_XBUTTON1 != 0 {
+        buttons |= 8;
+    }
+    if wparam & MK_XBUTTON2 != 0 {
+        buttons |= 16;
+    }
+    buttons
+}
+
+fn point_from_lparam(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam >> 16) & 0xffff) as u16 as i16 as i32;
+    (x, y)
+}
 
 struct Frame {
     bgra: Vec<u8>,
     width: i32,
     height: i32,
+    rect: Rect,
 }
 
 /// The frame shown by the window procedure. Written by `present`, read by
@@ -53,7 +178,7 @@ impl Window {
                 cbWndExtra: 0,
                 hInstance: std::ptr::null_mut(),
                 hIcon: std::ptr::null_mut(),
-                hCursor: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
                 hbrBackground: std::ptr::null_mut(),
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
@@ -103,7 +228,13 @@ impl Window {
     /// for `WM_PAINT` removes a message-queue round trip from the frame path;
     /// `WM_PAINT` still repaints the stored frame on expose/resize. Returns
     /// the previous frame's buffer so the caller can recycle the allocation.
-    pub fn present(&mut self, bgra: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
+    pub fn present(
+        &mut self,
+        bgra: Vec<u8>,
+        width: u32,
+        height: u32,
+        rect: Rect,
+    ) -> Option<Vec<u8>> {
         let previous = {
             let mut slot = FRAME
                 .lock()
@@ -112,6 +243,7 @@ impl Window {
                 bgra,
                 width: width as i32,
                 height: height as i32,
+                rect,
             })
         };
 
@@ -141,6 +273,76 @@ impl Window {
     }
 }
 
+impl Window {
+    /// Raw HWND for the D3D11 swap chain.
+    pub fn hwnd_raw(&self) -> *mut c_void {
+        self.hwnd as *mut c_void
+    }
+
+    /// Drain pending input events (call after `pump`).
+    pub fn drain_events(&mut self) -> Vec<InputEvent> {
+        let mut queue = EVENTS.lock().unwrap_or_else(|p| p.into_inner());
+        queue.drain(..).collect()
+    }
+
+    /// Current Windows clipboard text, if any.
+    pub fn clipboard_text(&self) -> Option<String> {
+        unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            let text = if handle.is_null() {
+                None
+            } else {
+                let ptr = GlobalLock(handle) as *const u16;
+                if ptr.is_null() {
+                    None
+                } else {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 1_000_000 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let text = String::from_utf16_lossy(slice);
+                    GlobalUnlock(handle);
+                    Some(text)
+                }
+            };
+            CloseClipboard();
+            text
+        }
+    }
+
+    /// Replace the Windows clipboard text. Best-effort: failures are
+    /// reported as `false`, never fatal.
+    pub fn set_clipboard_text(&self, text: &str) -> bool {
+        unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = wide.len() * 2;
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if handle.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(handle) as *mut u16;
+            if ptr.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(handle);
+            let ok = !SetClipboardData(CF_UNICODETEXT, handle).is_null();
+            CloseClipboard();
+            ok
+        }
+    }
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
@@ -156,6 +358,105 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_MOUSEMOVE => {
+            let (x, y) = point_from_lparam(lparam);
+            push_event(InputEvent::MouseMove {
+                x,
+                y,
+                buttons: buttons_from_wparam(wparam),
+            });
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            let (x, y) = point_from_lparam(lparam);
+            let button = match message {
+                WM_LBUTTONDOWN => MouseButton::Left,
+                WM_RBUTTONDOWN => MouseButton::Right,
+                WM_MBUTTONDOWN => MouseButton::Middle,
+                _ if (wparam >> 16) & 0xffff == 1 => MouseButton::X1,
+                _ => MouseButton::X2,
+            };
+            unsafe { SetCapture(hwnd) };
+            push_event(InputEvent::MouseButton {
+                button,
+                down: true,
+                x,
+                y,
+                buttons: buttons_from_wparam(wparam),
+            });
+            0
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+            let (x, y) = point_from_lparam(lparam);
+            let button = match message {
+                WM_LBUTTONUP => MouseButton::Left,
+                WM_RBUTTONUP => MouseButton::Right,
+                WM_MBUTTONUP => MouseButton::Middle,
+                _ if (wparam >> 16) & 0xffff == 1 => MouseButton::X1,
+                _ => MouseButton::X2,
+            };
+            let buttons = buttons_from_wparam(wparam);
+            if buttons == 0 {
+                unsafe { ReleaseCapture() };
+            }
+            push_event(InputEvent::MouseButton {
+                button,
+                down: false,
+                x,
+                y,
+                buttons,
+            });
+            0
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // Wheel coordinates are screen coordinates, unlike other mouse
+            // messages.
+            let (mut x, mut y) = point_from_lparam(lparam);
+            let mut point = windows_sys::Win32::Foundation::POINT { x, y };
+            unsafe { ScreenToClient(hwnd, &mut point) };
+            x = point.x;
+            y = point.y;
+            let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
+            let (delta_x, delta_y) = if message == WM_MOUSEHWHEEL {
+                (delta, 0)
+            } else {
+                (0, delta)
+            };
+            push_event(InputEvent::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                buttons: buttons_from_wparam(wparam & 0xffff),
+            });
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            push_event(InputEvent::Key {
+                vk: (wparam & 0xffff) as u16,
+                down: matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN),
+                repeat: (lparam & 0xffff) as u16,
+                extended: lparam & (1 << 24) != 0,
+            });
+            // Let Alt+F4 etc. keep working through the default procedure.
+            if message == WM_SYSKEYDOWN || message == WM_SYSKEYUP {
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            } else {
+                0
+            }
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam as u32) {
+                if !ch.is_control() {
+                    push_event(InputEvent::Char(ch));
+                }
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            push_event(InputEvent::FocusLost);
+            0
+        }
         WM_PAINT => {
             unsafe { paint(hwnd) };
             0
@@ -227,13 +528,17 @@ unsafe fn paint_frame(hdc: windows_sys::Win32::Graphics::Gdi::HDC, hwnd: HWND) {
     };
 
     unsafe {
-        if frame.width == target_width && frame.height == target_height {
+        // Black letterbox bars around the picture.
+        let brush = GetStockObject(BLACK_BRUSH);
+        FillRect(hdc, &client, brush);
+        let rect = frame.rect;
+        if frame.width == rect.width as i32 && frame.height == rect.height as i32 {
             SetDIBitsToDevice(
                 hdc,
-                0,
-                0,
-                target_width as u32,
-                target_height as u32,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
                 0,
                 0,
                 0,
@@ -247,10 +552,10 @@ unsafe fn paint_frame(hdc: windows_sys::Win32::Graphics::Gdi::HDC, hwnd: HWND) {
             SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
             StretchDIBits(
                 hdc,
-                0,
-                0,
-                target_width,
-                target_height,
+                rect.x,
+                rect.y,
+                rect.width as i32,
+                rect.height as i32,
                 0,
                 0,
                 frame.width,

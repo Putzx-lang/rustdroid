@@ -11,7 +11,11 @@ repository = "https://github.com/Putzx-lang/rustdroid"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libloading = "0.8.9"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading"] }
+# Direct3D11/DXGI/WASAPI COM interfaces live in the `windows` crate, not
+# windows-sys. Used only for the GPU renderer and audio playback; the
+# window/input path stays on windows-sys.
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 
 # Mirroring is a per-frame CPU path (decode glue, scale, YUV->BGRA) on
 # possibly weak hardware; favour runtime speed over build time.

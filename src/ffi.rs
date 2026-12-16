@@ -15,6 +15,7 @@ use crate::scale;
 use crate::yuv::{self, Plane};
 
 const AV_CODEC_ID_H264: c_int = 27;
+const AV_CODEC_ID_OPUS: c_int = 86076;
 const AVERROR_EAGAIN: c_int = -11;
 
 const AV_PIX_FMT_YUV420P: c_int = 0;
@@ -61,6 +62,8 @@ type StrError = unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int;
 /// `av_opt_set` from libavutil: set an AVCodecContext option by name, so
 /// low-delay flags can be applied without knowing the struct layout.
 type OptSet = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
+type OptSetBin = unsafe extern "C" fn(*mut c_void, *const c_char, *const u8, c_int, c_int) -> c_int;
+type OptGetInt = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int;
 
 #[derive(Default)]
 pub struct DecodedFrame {
@@ -298,6 +301,8 @@ struct Functions {
     new_packet: NewPacket,
     strerror: StrError,
     opt_set: Option<OptSet>,
+    opt_set_bin: Option<OptSetBin>,
+    opt_get_int: Option<OptGetInt>,
 }
 
 pub struct Decoder {
@@ -315,6 +320,16 @@ unsafe impl Send for Decoder {}
 
 impl Decoder {
     pub fn new() -> Result<Self> {
+        Self::new_codec(AV_CODEC_ID_H264, None, true)
+    }
+
+    /// Opus decoder for the audio stream. `extradata` is the codec config
+    /// packet (OpusHead) the server sends first, when present.
+    pub fn new_opus(extradata: Option<&[u8]>) -> Result<Self> {
+        Self::new_codec(AV_CODEC_ID_OPUS, extradata, false)
+    }
+
+    fn new_codec(codec_id: c_int, extradata: Option<&[u8]>, low_delay: bool) -> Result<Self> {
         let dir = locate_ffmpeg_dir()?;
 
         // avutil must be loaded first: avcodec resolves it as a dependency.
@@ -364,11 +379,13 @@ impl Decoder {
                     .context("av_strerror missing")?,
                 // Optional: older/other FFmpeg builds still decode without it.
                 opt_set: avutil.get(b"av_opt_set\0").ok().map(|symbol| *symbol),
+                opt_set_bin: avutil.get(b"av_opt_set_bin\0").ok().map(|symbol| *symbol),
+                opt_get_int: avutil.get(b"av_opt_get_int\0").ok().map(|symbol| *symbol),
             };
 
-            let codec = find_decoder(AV_CODEC_ID_H264);
+            let codec = find_decoder(codec_id);
             if codec.is_null() {
-                bail!("FFmpeg build has no H.264 decoder");
+                bail!("FFmpeg build has no decoder for codec id {codec_id}");
             }
 
             let ctx = alloc_context(codec);
@@ -384,7 +401,12 @@ impl Decoder {
                 functions,
             };
 
-            decoder.apply_low_delay_options();
+            if low_delay {
+                decoder.apply_low_delay_options();
+            }
+            if let Some(extradata) = extradata {
+                decoder.set_extradata(extradata);
+            }
 
             let status = open2(decoder.ctx, codec, std::ptr::null_mut());
             if status < 0 {
@@ -398,6 +420,189 @@ impl Decoder {
 
             Ok(decoder)
         }
+    }
+
+    /// Set codec extradata (e.g. OpusHead) by option name, avoiding any
+    /// AVCodecContext layout knowledge. Non-fatal: some decoders open fine
+    /// without it and fail per-packet instead, which the caller logs.
+    fn set_extradata(&self, extradata: &[u8]) {
+        let Some(opt_set_bin) = self.functions.opt_set_bin else {
+            eprintln!("audio: av_opt_set_bin unavailable, extradata not set");
+            return;
+        };
+        let status = unsafe {
+            opt_set_bin(
+                self.ctx,
+                c"extradata".as_ptr(),
+                extradata.as_ptr(),
+                extradata.len() as c_int,
+                0,
+            )
+        };
+        if status < 0 {
+            eprintln!(
+                "audio: could not set extradata ({})",
+                self.error_text(status)
+            );
+        }
+    }
+
+    /// Decode one Opus packet into interleaved stereo f32 samples at the
+    /// stream sample rate (48 kHz for scrcpy). Mono is duplicated to both
+    /// channels. Returns (samples, sample_rate).
+    pub fn decode_audio(&mut self, data: &[u8]) -> Result<Vec<(Vec<f32>, u32)>> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        unsafe {
+            let mut packet = (self.functions.packet_alloc)();
+            if packet.is_null() {
+                bail!("av_packet_alloc failed");
+            }
+            let status = (self.functions.new_packet)(packet, data.len() as c_int);
+            if status < 0 {
+                let message = self.error_text(status);
+                (self.functions.packet_free)(&mut packet);
+                bail!("av_new_packet failed: {message}");
+            }
+            let prefix = packet as *mut AvPacketPrefix;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (*prefix).data, data.len());
+            let mut status = (self.functions.send_packet)(self.ctx, packet);
+            if status == AVERROR_EAGAIN {
+                let drained = self.receive_audio_frames();
+                status = (self.functions.send_packet)(self.ctx, packet);
+                (self.functions.packet_free)(&mut packet);
+                let mut chunks = drained?;
+                if status < 0 {
+                    bail!("avcodec_send_packet failed: {}", self.error_text(status));
+                }
+                chunks.extend(self.receive_audio_frames()?);
+                return Ok(chunks);
+            }
+            (self.functions.packet_free)(&mut packet);
+            if status < 0 {
+                bail!("avcodec_send_packet failed: {}", self.error_text(status));
+            }
+        }
+        self.receive_audio_frames()
+    }
+
+    fn receive_audio_frames(&mut self) -> Result<Vec<(Vec<f32>, u32)>> {
+        let mut chunks = Vec::new();
+        loop {
+            let status = unsafe { (self.functions.receive_frame)(self.ctx, self.frame) };
+            if status < 0 {
+                break;
+            }
+            chunks.push(unsafe { self.copy_audio_frame() }?);
+        }
+        Ok(chunks)
+    }
+
+    unsafe fn copy_audio_frame(&self) -> Result<(Vec<f32>, u32)> {
+        // AVSampleFormat values (libavutil/samplefmt.h).
+        const AV_SAMPLE_FMT_U8: c_int = 0;
+        const AV_SAMPLE_FMT_S16: c_int = 1;
+        const AV_SAMPLE_FMT_S32: c_int = 2;
+        const AV_SAMPLE_FMT_FLT: c_int = 3;
+        const AV_SAMPLE_FMT_DBL: c_int = 4;
+        const AV_SAMPLE_FMT_U8P: c_int = 5;
+        const AV_SAMPLE_FMT_S16P: c_int = 6;
+        const AV_SAMPLE_FMT_S32P: c_int = 7;
+        const AV_SAMPLE_FMT_FLTP: c_int = 8;
+        const AV_SAMPLE_FMT_DBLP: c_int = 9;
+
+        let prefix = self.frame as *const AvFramePrefix;
+        let nb_samples = unsafe { (*prefix).nb_samples };
+        let format = unsafe { (*prefix).format };
+        if nb_samples <= 0 {
+            bail!("audio decoder produced an empty frame");
+        }
+        let nb_samples = nb_samples as usize;
+        let planar = matches!(
+            format,
+            AV_SAMPLE_FMT_U8P
+                | AV_SAMPLE_FMT_S16P
+                | AV_SAMPLE_FMT_S32P
+                | AV_SAMPLE_FMT_FLTP
+                | AV_SAMPLE_FMT_DBLP
+        );
+        // scrcpy audio is stereo; a second plane (planar) or a non-null
+        // second data pointer is the channel signal we can read without
+        // AVFrame layout beyond the stable prefix.
+        let channels = if planar && !unsafe { (*prefix).data[1] }.is_null() {
+            2
+        } else if planar {
+            1
+        } else {
+            2 // packed Opus output from FFmpeg is stereo for scrcpy streams
+        };
+
+        let read_sample = |channel: usize, index: usize| -> f32 {
+            let (plane, offset) = if planar {
+                (channel.min(channels - 1), index)
+            } else {
+                (0, index * channels + channel.min(channels - 1))
+            };
+            let data = unsafe { (*prefix).data[plane] };
+            if data.is_null() {
+                return 0.0;
+            }
+            unsafe {
+                match format {
+                    AV_SAMPLE_FMT_U8 | AV_SAMPLE_FMT_U8P => {
+                        (f32::from(*data.add(offset)) - 128.0) / 128.0
+                    }
+                    AV_SAMPLE_FMT_S16 | AV_SAMPLE_FMT_S16P => {
+                        f32::from(*(data as *const i16).add(offset)) / 32768.0
+                    }
+                    AV_SAMPLE_FMT_S32 | AV_SAMPLE_FMT_S32P => {
+                        *(data as *const i32).add(offset) as f32 / 2_147_483_648.0
+                    }
+                    AV_SAMPLE_FMT_FLT | AV_SAMPLE_FMT_FLTP => *(data as *const f32).add(offset),
+                    AV_SAMPLE_FMT_DBL | AV_SAMPLE_FMT_DBLP => {
+                        *(data as *const f64).add(offset) as f32
+                    }
+                    _ => 0.0,
+                }
+            }
+        };
+
+        if !matches!(
+            format,
+            AV_SAMPLE_FMT_U8
+                | AV_SAMPLE_FMT_S16
+                | AV_SAMPLE_FMT_S32
+                | AV_SAMPLE_FMT_FLT
+                | AV_SAMPLE_FMT_DBL
+                | AV_SAMPLE_FMT_U8P
+                | AV_SAMPLE_FMT_S16P
+                | AV_SAMPLE_FMT_S32P
+                | AV_SAMPLE_FMT_FLTP
+                | AV_SAMPLE_FMT_DBLP
+        ) {
+            bail!("unsupported decoded audio sample format {format}");
+        }
+
+        let mut samples = Vec::with_capacity(nb_samples * 2);
+        for index in 0..nb_samples {
+            samples.push(read_sample(0, index).clamp(-1.0, 1.0));
+            samples.push(read_sample(1, index).clamp(-1.0, 1.0));
+        }
+
+        // Sample rate by option name; scrcpy Opus is 48 kHz, which is also
+        // the fallback when the option is unavailable.
+        let mut sample_rate = 48_000u32;
+        if let Some(opt_get_int) = self.functions.opt_get_int {
+            let mut value: i64 = 0;
+            let status = unsafe { opt_get_int(self.frame, c"sample_rate".as_ptr(), 0, &mut value) };
+            if status >= 0 && value > 0 {
+                sample_rate = value as u32;
+            }
+        }
+
+        unsafe { (self.functions.frame_unref)(self.frame) };
+        Ok((samples, sample_rate))
     }
 
     /// Ask FFmpeg for the lowest-latency decode it can do, the same way

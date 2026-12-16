@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 /// Low-latency defaults tuned for a weak laptop; all overridable on the CLI.
 /// See the field docs on [`Args`] for the reasoning.
@@ -21,6 +21,16 @@ fn parse_max_fps(value: &str) -> Result<f32, String> {
         return Err(format!("frame rate must be >= 0: {value}"));
     }
     Ok(fps)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Renderer {
+    /// Direct3D 11 if available, GDI otherwise.
+    Auto,
+    /// Force Direct3D 11 (fail if unavailable).
+    Gpu,
+    /// Force the CPU/GDI renderer.
+    Gdi,
 }
 
 #[derive(Debug, Parser)]
@@ -83,6 +93,31 @@ pub struct Args {
     /// Stop after this many seconds (mostly for diagnostics).
     #[arg(long)]
     pub duration: Option<u64>,
+
+    /// Renderer: auto (GPU with GDI fallback), gpu, or gdi.
+    ///
+    /// The GPU renderer uploads YUV planes and converts in a shader, so the
+    /// CPU neither scales nor color-converts. GDI is the old CPU path.
+    #[arg(long, value_enum, default_value_t = Renderer::Auto)]
+    pub renderer: Renderer,
+
+    /// Present without waiting for vsync (lower latency, possible tearing).
+    ///
+    /// Default is vsync with at most one queued frame: stable pacing for a
+    /// small latency cost. Try this if delay matters more than tearing.
+    #[arg(long)]
+    pub no_vsync: bool,
+
+    /// Send letters/digits as raw Android keycodes instead of Unicode text.
+    ///
+    /// Better for games that need key hold; worse for typing with layouts
+    /// or accents.
+    #[arg(long)]
+    pub raw_keys: bool,
+
+    /// WASAPI playback buffer in milliseconds (audio latency floor).
+    #[arg(long, default_value_t = 60)]
+    pub audio_buffer_ms: u32,
 }
 
 #[cfg(test)]

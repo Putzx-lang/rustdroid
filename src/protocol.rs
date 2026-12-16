@@ -87,15 +87,6 @@ pub enum Header {
     },
 }
 
-impl Header {
-    pub fn payload_size(self) -> u32 {
-        match self {
-            Self::Session { .. } => 0,
-            Self::Media { size, .. } => size,
-        }
-    }
-}
-
 pub fn parse_header(buf: &[u8; PACKET_HEADER_LEN]) -> Result<Header> {
     if buf[0] & 0x80 != 0 {
         return Ok(Header::Session {

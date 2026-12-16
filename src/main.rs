@@ -1,16 +1,23 @@
 mod adb;
+mod audio;
+mod audio_buffer;
 mod bmp;
 mod cli;
+mod control;
+mod d3d11;
 mod ffi;
+mod geometry;
+mod input;
 mod latest;
 mod packet_merger;
 mod protocol;
 mod scale;
 mod server;
+mod stats;
 mod win32;
 mod yuv;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -22,10 +29,13 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use adb::Adb;
-use cli::Args;
+use cli::{Args, Renderer};
+use control::ControlQueue;
 use ffi::Decoder;
+use input::{ControlAction, InputMapper};
 use latest::LatestSlot;
 use protocol::{Codec, Header};
+use stats::{FpsMeter, StageStats};
 use win32::Window;
 
 const MAX_PACKET_SIZE: u32 = 64 * 1024 * 1024;
@@ -97,7 +107,7 @@ fn run(args: Args) -> Result<()> {
         Some(connect(port).context("could not open audio socket")?)
     };
 
-    let _control = if args.no_control {
+    let control_stream = if args.no_control {
         None
     } else {
         Some(connect(port).context("could not open control socket")?)
@@ -115,6 +125,7 @@ fn run(args: Args) -> Result<()> {
     println!("model  : {device_name}");
     println!("video  : {}", video_codec.name());
 
+    let mut audio_codec = None;
     let audio = match audio.take() {
         Some(mut stream) => {
             stream
@@ -123,18 +134,22 @@ fn run(args: Args) -> Result<()> {
             let codec = protocol::read_codec_id(&mut stream)?;
             stream.set_read_timeout(None)?;
             println!("audio  : {}", codec.name());
+            audio_codec = Some(codec);
             Some(stream)
         }
         None => None,
     };
 
-    if let Some(audio) = audio {
-        std::thread::spawn(move || {
-            if let Err(err) = drain(audio, "audio") {
-                eprintln!("audio: {err:#}");
-            }
-        });
-    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let audio_shutdown = audio.as_ref().and_then(|stream| stream.try_clone().ok());
+    let audio_thread = audio.map(|stream| {
+        let stop = Arc::clone(&stop);
+        let opus = audio_codec == Some(Codec::Opus);
+        let buffer_ms = args.audio_buffer_ms;
+        std::thread::spawn(move || audio::run_audio(stream, opus, &stop, buffer_ms))
+    });
+
+    let control = control_stream.map(|stream| start_control(stream));
 
     let mut window = if args.no_window {
         None
@@ -156,7 +171,102 @@ fn run(args: Args) -> Result<()> {
         (false, _) => None,
     };
 
-    read_video(video, args.duration, window.as_mut(), decoder, dump_frame)
+    let session_size = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+    let result = read_video(
+        video,
+        &args,
+        window.as_mut(),
+        decoder,
+        dump_frame,
+        control,
+        &session_size,
+        &stop,
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    if let Some(handle) = audio_shutdown {
+        let _ = handle.shutdown(std::net::Shutdown::Both);
+    }
+    if let Some(thread) = audio_thread {
+        match thread.join() {
+            Ok(stats) => print_audio_stats(&stats),
+            Err(_) => eprintln!("audio: thread panicked"),
+        }
+    }
+    result
+}
+
+/// Control socket plumbing: a writer thread draining the coalescing queue
+/// and a reader thread forwarding device messages (clipboard) to the UI.
+/// Neither may block the video pipeline.
+struct ControlHandle {
+    queue: Arc<ControlQueue>,
+    device_rx: mpsc::Receiver<control::DeviceMessage>,
+    shutdown: Option<TcpStream>,
+    writer: std::thread::JoinHandle<()>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+fn start_control(stream: TcpStream) -> ControlHandle {
+    let queue = Arc::new(ControlQueue::new());
+    let shutdown = stream.try_clone().ok();
+    let writer = {
+        let queue = Arc::clone(&queue);
+        let mut writer_stream = stream.try_clone().expect("clone control socket");
+        std::thread::spawn(move || {
+            while let Some(bytes) = queue.pop() {
+                if let Err(err) = writer_stream.write_all(&bytes) {
+                    eprintln!("control: write failed: {err}");
+                    break;
+                }
+            }
+        })
+    };
+    let (device_tx, device_rx) = mpsc::channel();
+    let reader = {
+        let mut reader_stream = stream;
+        std::thread::spawn(move || {
+            loop {
+                match control::read_device_message(&mut reader_stream) {
+                    Ok(Some(message)) => {
+                        if device_tx.send(message).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        eprintln!("control: {err:#}");
+                        break;
+                    }
+                }
+            }
+        })
+    };
+    ControlHandle {
+        queue,
+        device_rx,
+        shutdown,
+        writer,
+        reader,
+    }
+}
+
+fn print_audio_stats(stats: &audio::AudioStats) {
+    if stats.packets == 0 {
+        return;
+    }
+    println!(
+        "audio: {} packets, {:.2} MiB, {} frames decoded, playback {}, {} samples dropped (stale), {} silence samples (underrun)",
+        stats.packets,
+        stats.bytes as f64 / (1024.0 * 1024.0),
+        stats.decoded_frames,
+        if stats.playback { "on" } else { "off" },
+        stats.dropped_samples,
+        stats.underrun_samples
+    );
+    if stats.decode_errors > 0 {
+        println!("audio: {} packets failed to decode", stats.decode_errors);
+    }
 }
 
 /// A converted frame ready to blit, with its buffer owned so it can be
@@ -165,6 +275,48 @@ struct BgraFrame {
     bgra: Vec<u8>,
     width: u32,
     height: u32,
+    rect: geometry::Rect,
+}
+
+/// A frame ready to present: raw YUV for the GPU shader, or converted
+/// BGRA for the GDI fallback.
+enum PresentFrame {
+    Gpu(ffi::DecodedFrame),
+    Bgra(BgraFrame),
+}
+
+/// Per-stage timings shared between pipeline threads and the UI stats line.
+#[derive(Default)]
+struct SharedStats {
+    decode: std::sync::Mutex<StageStats>,
+    convert: std::sync::Mutex<StageStats>,
+}
+
+impl SharedStats {
+    fn record_decode(&self, duration: Duration) {
+        if let Ok(mut stats) = self.decode.lock() {
+            stats.record(duration);
+        }
+    }
+    fn record_convert(&self, duration: Duration) {
+        if let Ok(mut stats) = self.convert.lock() {
+            stats.record(duration);
+        }
+    }
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Ok(stats) = self.decode.lock() {
+            if let Some(text) = stats.describe("decode") {
+                parts.push(text);
+            }
+        }
+        if let Ok(stats) = self.convert.lock() {
+            if let Some(text) = stats.describe("convert") {
+                parts.push(text);
+            }
+        }
+        parts.join(", ")
+    }
 }
 
 /// Pipeline: socket+decode thread -> latest-frame slot -> convert thread ->
@@ -180,16 +332,20 @@ struct BgraFrame {
 /// into the next key frame exactly as before), but conversion and
 /// presentation only ever see the newest frame: intermediate frames are
 /// overwritten in the slots and counted as dropped, never queued.
+#[allow(clippy::too_many_arguments)]
 fn read_video(
     video: TcpStream,
-    duration: Option<u64>,
-    window: Option<&mut Window>,
+    args: &Args,
+    mut window: Option<&mut Window>,
     decoder: Option<Decoder>,
     dump_frame: Option<PathBuf>,
+    mut control: Option<ControlHandle>,
+    session_size: &Arc<(AtomicU32, AtomicU32)>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<()> {
+    let duration = args.duration;
     let decoded_slot = Arc::new(LatestSlot::<ffi::DecodedFrame>::new());
-    let bgra_slot = Arc::new(LatestSlot::<BgraFrame>::new());
-    let stop = Arc::new(AtomicBool::new(false));
+    let present_slot = Arc::new(LatestSlot::<PresentFrame>::new());
     let target_width = Arc::new(AtomicU32::new(0));
     let target_height = Arc::new(AtomicU32::new(0));
     if let Some(window) = window.as_deref() {
@@ -197,6 +353,35 @@ fn read_video(
         target_width.store(width, Ordering::Relaxed);
         target_height.store(height, Ordering::Relaxed);
     }
+
+    // GPU renderer first; GDI is the fallback, never a hard dependency
+    // (unless the user forced --renderer gpu).
+    let mut gpu: Option<d3d11::GpuRenderer> = None;
+    if let Some(window) = window.as_deref() {
+        if args.renderer != Renderer::Gdi {
+            let (width, height) = window.client_size();
+            match d3d11::GpuRenderer::new(window.hwnd_raw(), width, height, !args.no_vsync) {
+                Ok(renderer) => {
+                    println!(
+                        "render : Direct3D 11 (YUV shader, vsync {})",
+                        if args.no_vsync { "off" } else { "on" }
+                    );
+                    gpu = Some(renderer);
+                }
+                Err(err) => {
+                    if args.renderer == Renderer::Gpu {
+                        return Err(err.context("GPU renderer requested but unavailable"));
+                    }
+                    eprintln!("render: Direct3D 11 unavailable ({err:#}), using GDI fallback");
+                }
+            }
+        }
+        if gpu.is_none() {
+            println!("render : GDI (CPU convert + blit)");
+        }
+    }
+    let gpu_mode = gpu.is_some();
+    let shared_stats = Arc::new(SharedStats::default());
 
     // Buffer recycling: consumed decoded frames go back to the decoder,
     // presented BGRA buffers go back to the converter. Bounded and
@@ -210,7 +395,9 @@ fn read_video(
 
     let decoder_thread = {
         let decoded_slot = Arc::clone(&decoded_slot);
-        let stop = Arc::clone(&stop);
+        let stop = Arc::clone(stop);
+        let session_size = Arc::clone(session_size);
+        let shared_stats = Arc::clone(&shared_stats);
         std::thread::spawn(move || {
             let result = decode_loop(
                 video,
@@ -221,6 +408,8 @@ fn read_video(
                 &decoded_slot,
                 &stop,
                 &recycle_frame_rx,
+                &session_size,
+                &shared_stats,
             );
             decoded_slot.close();
             result
@@ -229,19 +418,23 @@ fn read_video(
 
     let converter_thread = if window.is_some() {
         let decoded_slot = Arc::clone(&decoded_slot);
-        let bgra_slot = Arc::clone(&bgra_slot);
+        let present_slot = Arc::clone(&present_slot);
         let target_width = Arc::clone(&target_width);
         let target_height = Arc::clone(&target_height);
+        let shared_stats = Arc::clone(&shared_stats);
+        let recycle_frame_tx = recycle_frame_tx.clone();
         Some(std::thread::spawn(move || {
             let converted = convert_loop(
                 &decoded_slot,
-                &bgra_slot,
+                &present_slot,
                 &target_width,
                 &target_height,
                 &recycle_frame_tx,
                 &recycle_bgra_rx,
+                gpu_mode,
+                &shared_stats,
             );
-            bgra_slot.close();
+            present_slot.close();
             converted
         }))
     } else {
@@ -257,12 +450,22 @@ fn read_video(
         };
         stats.dropped_before_convert = decoded_slot.dropped();
         print_video_stats(&stats);
+        if let Some(control) = control.take() {
+            finish_control(control);
+        }
         return Ok(());
     }
 
     let mut presented = 0u64;
     let mut window_closed = false;
-    if let Some(window) = window {
+    let mut fps = FpsMeter::default();
+    let mut present_stats = StageStats::default();
+    let mut mapper = InputMapper::new(args.raw_keys);
+    let mut clipboard_sequence = 0u64;
+    let mut last_sent_clipboard = String::new();
+    let mut last_stats_print = Instant::now();
+    let mut frame_size = (0u32, 0u32);
+    if let Some(window) = window.as_deref_mut() {
         loop {
             if !window.pump() {
                 println!("window closed");
@@ -272,18 +475,148 @@ fn read_video(
             let (width, height) = window.client_size();
             target_width.store(width, Ordering::Relaxed);
             target_height.store(height, Ordering::Relaxed);
+            let mut gpu_failed = false;
+            if let Some(gpu) = gpu.as_mut() {
+                if let Err(err) = gpu.resize(width, height) {
+                    eprintln!("render: resize failed ({err:#}), switching to GDI fallback");
+                    gpu_failed = true;
+                }
+            }
+            if gpu_failed {
+                gpu = None;
+            }
 
-            match bgra_slot.take_timeout(Duration::from_millis(8)) {
-                Some(frame) => {
-                    presented += 1;
-                    if let Some(previous) = window.present(frame.bgra, frame.width, frame.height) {
-                        let _ = recycle_bgra_tx.try_send(previous);
+            // Geometry for input mapping: session size is authoritative;
+            // the last presented frame is the fallback before it arrives.
+            let session = (
+                session_size.0.load(Ordering::Relaxed),
+                session_size.1.load(Ordering::Relaxed),
+            );
+            let screen = if session.0 > 0 { session } else { frame_size };
+            let rect = geometry::fit_rect(width, height, screen.0, screen.1);
+            let actions = mapper.set_geometry(screen.0, screen.1, rect);
+            dispatch_actions(
+                actions,
+                control.as_ref(),
+                window,
+                &mut clipboard_sequence,
+                &mut last_sent_clipboard,
+            );
+            for event in window.drain_events() {
+                let actions = mapper.handle(event);
+                dispatch_actions(
+                    actions,
+                    control.as_ref(),
+                    window,
+                    &mut clipboard_sequence,
+                    &mut last_sent_clipboard,
+                );
+            }
+            if let Some(control) = control.as_ref() {
+                while let Ok(message) = control.device_rx.try_recv() {
+                    match message {
+                        control::DeviceMessage::Clipboard(text) => {
+                            if text != last_sent_clipboard && window.set_clipboard_text(&text) {
+                                println!("clipboard: {} chars from device", text.chars().count());
+                            }
+                        }
+                        control::DeviceMessage::AckClipboard(_) => {}
+                        control::DeviceMessage::UhidOutput { .. } => {}
                     }
                 }
-                None if bgra_slot.is_closed() => break,
+            }
+
+            match present_slot.take_timeout(Duration::from_millis(4)) {
+                Some(frame) => {
+                    let present_start = Instant::now();
+                    match frame {
+                        PresentFrame::Gpu(decoded) => {
+                            frame_size = (decoded.width as u32, decoded.height as u32);
+                            let rect =
+                                geometry::fit_rect(width, height, frame_size.0, frame_size.1);
+                            let mut presented_ok = false;
+                            let mut gpu_failed = false;
+                            if let (Some(gpu), Some(rect)) = (gpu.as_mut(), rect) {
+                                match gpu.present(&decoded, rect) {
+                                    Ok(()) => presented_ok = true,
+                                    Err(err) => {
+                                        eprintln!(
+                                            "render: GPU present failed ({err:#}), switching to GDI fallback"
+                                        );
+                                        gpu_failed = true;
+                                    }
+                                }
+                            }
+                            if gpu_failed {
+                                gpu = None;
+                            }
+                            if !presented_ok {
+                                // One-off CPU convert for this frame; the
+                                // converter thread keeps producing GPU
+                                // frames, so keep converting here until
+                                // restart. (Rare: device lost mid-session.)
+                                if let Some(rect) = rect {
+                                    let mut bgra = Vec::new();
+                                    let mut scratch = ffi::ConvertScratch::default();
+                                    if decoded
+                                        .to_bgra_scaled_into(
+                                            rect.width as usize,
+                                            rect.height as usize,
+                                            &mut scratch,
+                                            &mut bgra,
+                                        )
+                                        .is_ok()
+                                    {
+                                        if let Some(previous) =
+                                            window.present(bgra, rect.width, rect.height, rect)
+                                        {
+                                            let _ = recycle_bgra_tx.try_send(previous);
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = recycle_frame_tx.try_send(decoded);
+                        }
+                        PresentFrame::Bgra(frame) => {
+                            if let Some(previous) =
+                                window.present(frame.bgra, frame.width, frame.height, frame.rect)
+                            {
+                                let _ = recycle_bgra_tx.try_send(previous);
+                            }
+                        }
+                    }
+                    present_stats.record(present_start.elapsed());
+                    presented += 1;
+                    fps.record(Instant::now());
+                }
+                None if present_slot.is_closed() => break,
                 None => {}
             }
+
+            if last_stats_print.elapsed() >= Duration::from_secs(5) && presented > 0 {
+                last_stats_print = Instant::now();
+                println!(
+                    "stats: {}, dropped {} before convert / {} before present, {}, {}",
+                    fps.describe(),
+                    decoded_slot.dropped(),
+                    present_slot.dropped(),
+                    shared_stats.describe(),
+                    present_stats.describe("present").unwrap_or_default()
+                );
+            }
         }
+    }
+
+    // Never leave a finger/key stuck on the phone.
+    let actions = mapper.release_all();
+    if let (Some(control), Some(window)) = (control.as_ref(), window.as_deref()) {
+        dispatch_actions(
+            actions,
+            Some(control),
+            window,
+            &mut clipboard_sequence,
+            &mut last_sent_clipboard,
+        );
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -310,9 +643,71 @@ fn read_video(
     stats.presented_frames = presented;
     stats.converted_frames = converted.unwrap_or(0);
     stats.dropped_before_convert = decoded_slot.dropped();
-    stats.dropped_before_present = bgra_slot.dropped();
+    stats.dropped_before_present = present_slot.dropped();
+    stats.fps_line = fps.describe();
+    stats.stage_line = format!(
+        "{}, {}",
+        shared_stats.describe(),
+        present_stats.describe("present").unwrap_or_default()
+    );
     print_video_stats(&stats);
+    if let Some(control) = control.take() {
+        let dropped = control.queue.dropped_moves();
+        let rejected = control.queue.rejected();
+        if dropped > 0 || rejected > 0 {
+            println!(
+                "control: {dropped} stale mouse moves coalesced, {rejected} messages rejected (queue full)"
+            );
+        }
+        finish_control(control);
+    }
     Ok(())
+}
+
+fn finish_control(control: ControlHandle) {
+    control.queue.close();
+    if let Some(handle) = &control.shutdown {
+        let _ = handle.shutdown(std::net::Shutdown::Both);
+    }
+    let _ = control.writer.join();
+    let _ = control.reader.join();
+}
+
+/// Execute translated input actions: queue control bytes, or bridge the
+/// clipboard through the window.
+fn dispatch_actions(
+    actions: Vec<ControlAction>,
+    control: Option<&ControlHandle>,
+    window: &Window,
+    clipboard_sequence: &mut u64,
+    last_sent_clipboard: &mut String,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    for action in actions {
+        match action {
+            ControlAction::Send { bytes, coalesce } => control.queue.push(bytes, coalesce),
+            ControlAction::DeviceCopy { cut } => {
+                control.queue.push(
+                    control::encode_get_clipboard(if cut { 2 } else { 1 }),
+                    false,
+                );
+            }
+            ControlAction::PasteFromPc => {
+                if let Some(text) = window.clipboard_text() {
+                    if !text.is_empty() {
+                        *clipboard_sequence += 1;
+                        *last_sent_clipboard = text.clone();
+                        control.queue.push(
+                            control::encode_set_clipboard(*clipboard_sequence, true, &text),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Socket + decode stage. Runs on its own thread; never waits on the UI.
@@ -326,6 +721,8 @@ fn decode_loop(
     decoded_slot: &LatestSlot<ffi::DecodedFrame>,
     stop: &AtomicBool,
     recycle_rx: &mpsc::Receiver<ffi::DecodedFrame>,
+    session_size: &(AtomicU32, AtomicU32),
+    shared_stats: &SharedStats,
 ) -> Result<VideoStats> {
     let start = Instant::now();
     let mut packet = Vec::new();
@@ -367,6 +764,8 @@ fn decode_loop(
                 );
                 stats.width = width;
                 stats.height = height;
+                session_size.0.store(width, Ordering::Relaxed);
+                session_size.1.store(height, Ordering::Relaxed);
             }
             Header::Media {
                 pts,
@@ -425,7 +824,10 @@ fn decode_loop(
                     }
                 }
 
-                match decoder.decode_recycled(&packet, &mut recycle) {
+                let decode_start = Instant::now();
+                let decode_result = decoder.decode_recycled(&packet, &mut recycle);
+                shared_stats.record_decode(decode_start.elapsed());
+                match decode_result {
                     Ok(frames) => {
                         for frame in frames {
                             stats.decoded_frames += 1;
@@ -472,14 +874,20 @@ fn decode_loop(
     Ok(stats)
 }
 
-/// Scale + YUV->BGRA stage. Only ever converts the newest decoded frame.
+/// Frame preparation stage. In GPU mode frames pass through untouched
+/// (the shader scales and converts); in GDI mode they are scaled to the
+/// letterboxed picture rectangle and converted here, off the UI thread.
+/// Either way only the newest frame is ever prepared.
+#[allow(clippy::too_many_arguments)]
 fn convert_loop(
     decoded_slot: &LatestSlot<ffi::DecodedFrame>,
-    bgra_slot: &LatestSlot<BgraFrame>,
+    present_slot: &LatestSlot<PresentFrame>,
     target_width: &AtomicU32,
     target_height: &AtomicU32,
     recycle_frame_tx: &mpsc::SyncSender<ffi::DecodedFrame>,
     recycle_bgra_rx: &mpsc::Receiver<Vec<u8>>,
+    gpu_mode: bool,
+    shared_stats: &SharedStats,
 ) -> u64 {
     let mut scratch = ffi::ConvertScratch::default();
     let mut spare_bgra: Option<Vec<u8>> = None;
@@ -494,32 +902,55 @@ fn convert_loop(
             continue;
         };
 
+        if gpu_mode {
+            converted += 1;
+            if let Some(PresentFrame::Gpu(replaced)) =
+                present_slot.publish(PresentFrame::Gpu(frame))
+            {
+                let _ = recycle_frame_tx.try_send(replaced);
+            }
+            continue;
+        }
+
         let (client_width, client_height) = (
             target_width.load(Ordering::Relaxed),
             target_height.load(Ordering::Relaxed),
         );
-        let (width, height) = if client_width > 0 && client_height > 0 {
-            (client_width, client_height)
-        } else {
-            (frame.width as u32, frame.height as u32)
+        let Some(rect) = geometry::fit_rect(
+            client_width.max(1),
+            client_height.max(1),
+            frame.width as u32,
+            frame.height as u32,
+        ) else {
+            let _ = recycle_frame_tx.try_send(frame);
+            continue;
         };
 
         let mut bgra = spare_bgra
             .take()
             .or_else(|| recycle_bgra_rx.try_recv().ok())
             .unwrap_or_default();
-        let result =
-            frame.to_bgra_scaled_into(width as usize, height as usize, &mut scratch, &mut bgra);
+        let convert_start = Instant::now();
+        let result = frame.to_bgra_scaled_into(
+            rect.width as usize,
+            rect.height as usize,
+            &mut scratch,
+            &mut bgra,
+        );
+        shared_stats.record_convert(convert_start.elapsed());
         let _ = recycle_frame_tx.try_send(frame);
 
         match result {
             Ok(()) => {
                 converted += 1;
-                if let Some(replaced) = bgra_slot.publish(BgraFrame {
-                    bgra,
-                    width,
-                    height,
-                }) {
+                if let Some(PresentFrame::Bgra(replaced)) =
+                    present_slot.publish(PresentFrame::Bgra(BgraFrame {
+                        bgra,
+                        width: rect.width,
+                        height: rect.height,
+                        rect,
+                    }))
+                {
                     spare_bgra = Some(replaced.bgra);
                 }
             }
@@ -568,35 +999,12 @@ fn print_video_stats(stats: &VideoStats) {
     if stats.decode_errors > 0 {
         println!("decode: {} packets failed", stats.decode_errors);
     }
-}
-
-fn drain(mut stream: TcpStream, label: &'static str) -> Result<()> {
-    let mut packet = Vec::new();
-    let mut packets = 0u64;
-    let mut bytes = 0u64;
-
-    while let Some(header) = protocol::read_header(&mut stream)? {
-        let size = header.payload_size();
-        if size > MAX_PACKET_SIZE {
-            bail!("refusing {label} packet of {size} bytes");
-        }
-        packet.clear();
-        let read = Read::by_ref(&mut stream)
-            .take(u64::from(size))
-            .read_to_end(&mut packet)
-            .with_context(|| format!("truncated {label} packet"))?;
-        if read != size as usize {
-            bail!("truncated {label} packet ({read} of {size} bytes)");
-        }
-        packets += 1;
-        bytes += u64::from(size);
+    if !stats.fps_line.is_empty() {
+        println!("stats: {}", stats.fps_line);
     }
-
-    println!(
-        "{label}: {packets} packets, {:.2} MiB",
-        bytes as f64 / (1024.0 * 1024.0)
-    );
-    Ok(())
+    if !stats.stage_line.is_empty() {
+        println!("stages: {}", stats.stage_line);
+    }
 }
 
 #[derive(Default)]
@@ -611,6 +1019,8 @@ struct VideoStats {
     dropped_before_convert: u64,
     dropped_before_present: u64,
     decode_errors: u64,
+    fps_line: String,
+    stage_line: String,
     width: u32,
     height: u32,
     last_pts: u64,
